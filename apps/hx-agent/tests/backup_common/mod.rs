@@ -633,6 +633,7 @@ fn start_drive(socket: PathBuf) -> DriveCtl {
     ctl
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_drive(
     conn: UnixStream,
     store: &Arc<Mutex<Store>>,
