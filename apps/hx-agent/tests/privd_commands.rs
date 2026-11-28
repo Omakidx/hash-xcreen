@@ -1327,8 +1327,10 @@ async fn reserved_and_unavailable_commands_answer_unimplemented() {
     let h = Harness::start(GW);
     make_ready(&h).await;
     for c in [
-        Command::BackupRun(Default::default()),
-        Command::RestoreStart(Default::default()),
+        // The five Phase 2 commands that stay reserved after W5b-1 (ipc.md 6.14).
+        Command::SetBackupSchedule(Default::default()),
+        Command::SetBackupCredentials(Default::default()),
+        Command::RestoreConfirm(Default::default()),
         Command::GenerateRecoveryKey(Default::default()),
         Command::BeginSecretUpload(pb::BeginSecretUploadRequest {
             kind: pb::SecretKind::DriveToken as i32,

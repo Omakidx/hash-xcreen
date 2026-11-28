@@ -69,6 +69,21 @@ pub const MAX_UNINSTALL_TEXT_LEN: usize = 256;
 /// Maximum number of secret slots on one request.
 pub const MAX_SECRET_SLOTS: usize = 4;
 
+/// Longest watch of `BackupStatus` and `RestoreStatus`, in seconds (section 6.14).
+pub const MAX_WATCH_S: u32 = 600;
+/// Most entries `ListBackups` returns and its largest `limit` (section 6.14).
+pub const MAX_LIST_BACKUPS: u32 = 256;
+/// The `limit` of `ListBackups` when the request says 0.
+pub const DEFAULT_LIST_BACKUPS: u32 = 64;
+/// Most `last` jobs in a `BackupStatusResult`: one per job kind.
+pub const MAX_LAST_JOBS: usize = 8;
+/// Bytes of a job id (the `Hello.job_id` of the repository link).
+pub const JOB_ID_LEN: usize = 16;
+/// Bytes of a snapshot id.
+pub const SNAPSHOT_ID_LEN: usize = 32;
+/// Longest `BackupRecovery.reason` and `RestorePoint.target`.
+pub const MAX_BACKUP_TEXT_LEN: usize = 256;
+
 /// `Hello` must arrive within this long of accept.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// The body of a frame must arrive within this long of its header.

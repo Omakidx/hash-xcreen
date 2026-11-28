@@ -71,6 +71,9 @@ const S30: Option<u32> = Some(30_000);
 const S60: Option<u32> = Some(60_000);
 const M2: Option<u32> = Some(120_000);
 const M5: Option<u32> = Some(300_000);
+/// A status command that may watch a running job for up to [`super::MAX_WATCH_S`] seconds, plus
+/// a minute to answer (section 6.14).
+const WATCH: Option<u32> = Some((super::MAX_WATCH_S + 60) * 1000);
 
 /// Class, name and deadline of a command.
 pub fn command_info(cmd: &Command) -> CommandInfo {
@@ -110,18 +113,19 @@ pub fn command_info(cmd: &Command) -> CommandInfo {
         Command::PepperEnrol(_) => info("PepperEnrol", A, false, S30),
         Command::RecordEvent(_) => info("RecordEvent", A, false, S10),
         Command::BeginSecretUpload(_) => info("BeginSecretUpload", A, true, None),
-        Command::BackupRun(_) => info("BackupRun", A, true, None),
-        Command::BackupCancel(_) => info("BackupCancel", A, true, None),
-        Command::BackupStatus(_) => info("BackupStatus", R, true, None),
-        Command::ListBackups(_) => info("ListBackups", R, true, None),
+        Command::BackupRun(_) => info("BackupRun", A, false, S60),
+        Command::BackupCancel(_) => info("BackupCancel", A, false, S10),
+        Command::BackupStatus(_) => info("BackupStatus", R, false, WATCH),
+        Command::ListBackups(_) => info("ListBackups", R, false, S10),
         Command::SetBackupSchedule(_) => info("SetBackupSchedule", A, true, None),
         Command::SetBackupCredentials(_) => info("SetBackupCredentials", A, true, None),
-        Command::VerifyBackup(_) => info("VerifyBackup", A, true, None),
-        Command::PruneBackups(_) => info("PruneBackups", A, true, None),
-        Command::RestoreStart(_) => info("RestoreStart", A, true, None),
-        Command::RestoreStatus(_) => info("RestoreStatus", R, true, None),
+        Command::VerifyBackup(_) => info("VerifyBackup", A, false, S60),
+        Command::PruneBackups(_) => info("PruneBackups", A, false, S60),
+        Command::RestoreStart(_) => info("RestoreStart", A, false, M2),
+        Command::RestoreStatus(_) => info("RestoreStatus", R, false, WATCH),
         Command::RestoreConfirm(_) => info("RestoreConfirm", A, true, None),
         Command::GenerateRecoveryKey(_) => info("GenerateRecoveryKey", A, true, None),
+        Command::DiscardRestore(_) => info("DiscardRestore", A, false, M2),
     }
 }
 

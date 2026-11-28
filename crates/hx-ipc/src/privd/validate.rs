@@ -14,9 +14,10 @@ use super::commands::{
 };
 use super::pb::{self, SecretKind, request::Command};
 use super::{
-    MAC_LEN, MAX_ERROR_MESSAGE_LEN, MAX_PASSWORD_BYTES, MAX_PROGRESS_STEP_LEN, MAX_SECRET_BYTES,
-    MAX_SECRET_SLOTS, MAX_SOFTWARE_LEN, MAX_UNINSTALL_ITEMS, MAX_UNINSTALL_TEXT_LEN, Side,
-    UPLOAD_NONCE_LEN,
+    JOB_ID_LEN, MAC_LEN, MAX_BACKUP_TEXT_LEN, MAX_ERROR_MESSAGE_LEN, MAX_LAST_JOBS,
+    MAX_LIST_BACKUPS, MAX_PASSWORD_BYTES, MAX_PROGRESS_STEP_LEN, MAX_SECRET_BYTES,
+    MAX_SECRET_SLOTS, MAX_SOFTWARE_LEN, MAX_UNINSTALL_ITEMS, MAX_UNINSTALL_TEXT_LEN, MAX_WATCH_S,
+    SNAPSHOT_ID_LEN, Side, UPLOAD_NONCE_LEN,
 };
 use crate::error::FrameError;
 use crate::secret::Secret;
@@ -108,8 +109,103 @@ fn validate_response(r: &pb::Response) -> Check {
             }
             Ok(())
         }
+        Some(R::BackupRun(r)) => require(r.job_id.len() == JOB_ID_LEN, "backup_run.job_id"),
+        Some(R::VerifyBackup(r)) => require(r.job_id.len() == JOB_ID_LEN, "verify_backup.job_id"),
+        Some(R::PruneBackups(r)) => require(r.job_id.len() == JOB_ID_LEN, "prune_backups.job_id"),
+        Some(R::RestoreStart(r)) => require(r.job_id.len() == JOB_ID_LEN, "restore_start.job_id"),
+        Some(R::BackupCancel(r)) => {
+            require(
+                r.job_id.is_empty() || r.job_id.len() == JOB_ID_LEN,
+                "backup_cancel.job_id",
+            )?;
+            known_or_unset::<pb::BackupJobKind>(r.kind, "backup_cancel.kind")
+        }
+        Some(R::BackupStatus(r)) => validate_backup_status(r),
+        Some(R::ListBackups(r)) => {
+            require(
+                r.entries.len() <= MAX_LIST_BACKUPS as usize,
+                "list_backups.entries",
+            )?;
+            for e in &r.entries {
+                require(
+                    e.snapshot_id.len() == SNAPSHOT_ID_LEN && e.job_id.len() == JOB_ID_LEN,
+                    "list_backups.entries.id",
+                )?;
+            }
+            Ok(())
+        }
+        Some(R::RestoreStatus(r)) => {
+            known_or_unset::<pb::RestoreState>(r.state, "restore_status.state")?;
+            for j in r.current.iter().chain(r.last.iter()) {
+                validate_backup_job(j)?;
+            }
+            validate_recovery(r.recovery.as_ref())?;
+            if let Some(k) = &r.kept {
+                require(
+                    k.snapshot_id.len() == SNAPSHOT_ID_LEN && k.job_id.len() == JOB_ID_LEN,
+                    "restore_status.kept",
+                )?;
+                require(
+                    k.target
+                        .as_ref()
+                        .is_none_or(|t| t.len() <= MAX_BACKUP_TEXT_LEN),
+                    "restore_status.kept.target",
+                )?;
+            }
+            Ok(())
+        }
         Some(_) => Ok(()),
     }
+}
+
+fn validate_backup_status(r: &pb::BackupStatusResult) -> Check {
+    require(r.last.len() <= MAX_LAST_JOBS, "backup_status.last")?;
+    for j in r.current.iter().chain(r.last.iter()) {
+        validate_backup_job(j)?;
+    }
+    validate_recovery(r.recovery.as_ref())?;
+    known_or_unset::<pb::BackoffReason>(r.backoff_reason, "backup_status.backoff_reason")?;
+    require(
+        r.last_verified_read_data_percent <= 100,
+        "backup_status.last_verified_read_data_percent",
+    )
+}
+
+fn validate_recovery(r: Option<&pb::BackupRecovery>) -> Check {
+    require(
+        r.is_none_or(|r| {
+            r.reason
+                .as_ref()
+                .is_none_or(|t| t.len() <= MAX_BACKUP_TEXT_LEN)
+        }),
+        "backup_recovery.reason",
+    )
+}
+
+fn validate_backup_job(j: &pb::BackupJob) -> Check {
+    require(j.job_id.len() == JOB_ID_LEN, "backup_job.job_id")?;
+    known_or_unset::<pb::BackupJobKind>(j.kind, "backup_job.kind")?;
+    known_or_unset::<pb::BackupJobState>(j.state, "backup_job.state")?;
+    if let Some(p) = &j.progress {
+        require(
+            p.step.len() <= MAX_PROGRESS_STEP_LEN,
+            "backup_job.progress.step",
+        )?;
+        require(
+            p.percent <= 100 || p.percent == 255,
+            "backup_job.progress.percent",
+        )?;
+    }
+    if let Some(o) = &j.outcome {
+        require(
+            o.snapshot_id.is_empty() || o.snapshot_id.len() == SNAPSHOT_ID_LEN,
+            "backup_outcome.snapshot_id",
+        )?;
+        known_or_unset::<pb::BackupFailure>(o.failure, "backup_outcome.failure")?;
+        known_or_unset::<pb::BackupErrorClass>(o.repo_class, "backup_outcome.repo_class")?;
+        known_or_unset::<pb::BackupWorkerError>(o.worker_error, "backup_outcome.worker_error")?;
+    }
+    Ok(())
 }
 
 /// The desktop id carried by a command, if it has one.
@@ -132,6 +228,15 @@ fn desktop_id(cmd: &Command) -> Option<&str> {
         Command::RestartSession(r) => &r.desktop_id,
         Command::DestroyDesktop(r) => &r.desktop_id,
         Command::BeginSecretUpload(r) => &r.desktop_id,
+        Command::BackupRun(r) => &r.desktop_id,
+        Command::BackupCancel(r) => &r.desktop_id,
+        Command::BackupStatus(r) => &r.desktop_id,
+        Command::ListBackups(r) => &r.desktop_id,
+        Command::VerifyBackup(r) => &r.desktop_id,
+        Command::PruneBackups(r) => &r.desktop_id,
+        Command::RestoreStart(r) => &r.desktop_id,
+        Command::RestoreStatus(r) => &r.desktop_id,
+        Command::DiscardRestore(r) => &r.desktop_id,
         _ => return None,
     })
 }
@@ -212,6 +317,36 @@ fn validate_arguments(cmd: &Command) -> Check {
                 Ok(SecretKind::DriveToken | SecretKind::BackupKey)
             ),
             "begin_secret_upload.kind",
+        ),
+        Command::BackupCancel(r) => require(
+            r.job_id.is_empty() || r.job_id.len() == JOB_ID_LEN,
+            "backup_cancel.job_id",
+        ),
+        Command::BackupStatus(r) => {
+            require(
+                r.job_id.is_empty() || r.job_id.len() == JOB_ID_LEN,
+                "backup_status.job_id",
+            )?;
+            require(r.watch_s <= MAX_WATCH_S, "backup_status.watch_s")
+        }
+        Command::RestoreStatus(r) => {
+            require(
+                r.job_id.is_empty() || r.job_id.len() == JOB_ID_LEN,
+                "restore_status.job_id",
+            )?;
+            require(r.watch_s <= MAX_WATCH_S, "restore_status.watch_s")
+        }
+        Command::ListBackups(r) => require(r.limit <= MAX_LIST_BACKUPS, "list_backups.limit"),
+        Command::VerifyBackup(r) => require(
+            r.read_data_percent <= 100,
+            "verify_backup.read_data_percent",
+        ),
+        Command::PruneBackups(r) => {
+            known::<pb::RetentionPreset>(r.retention, "prune_backups.retention")
+        }
+        Command::RestoreStart(r) => require(
+            r.snapshot_id.len() == SNAPSHOT_ID_LEN,
+            "restore_start.snapshot_id",
         ),
         _ => Ok(()),
     }
