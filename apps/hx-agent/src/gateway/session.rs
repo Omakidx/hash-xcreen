@@ -71,7 +71,7 @@ const SELF_REPLACE_PING: Duration = Duration::from_secs(1);
 /// `true` expire after 15 minutes (`docs/ipc.md` sections 6.14 and 29).
 pub const PRESENCE_REFRESH: Duration = Duration::from_secs(5 * 60);
 /// Bound on one `SetClientPresence` call.
-const PRESENCE_CALL_TIMEOUT: Duration = Duration::from_secs(15);
+pub const PRESENCE_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// How soon a `SetClientPresence` that failed is tried again (at most this, never more than the
 /// refresh).
 const PRESENCE_RETRY: Duration = Duration::from_secs(30);
@@ -99,6 +99,8 @@ pub struct SessionSettings {
     /// How often `SetClientPresence` is repeated while a client holds the desktop
     /// ([`PRESENCE_REFRESH`]; tests shorten it).
     pub presence_refresh: Duration,
+    /// The bound on one `SetClientPresence` call ([`PRESENCE_CALL_TIMEOUT`]; tests shorten it).
+    pub presence_timeout: Duration,
 }
 
 struct Active {
@@ -164,6 +166,7 @@ impl SessionManager {
                 settings.desktop_id.clone(),
                 presence_rx,
                 settings.presence_refresh,
+                settings.presence_timeout,
             ));
         }
         Arc::new(Self {
@@ -376,19 +379,29 @@ async fn presence_loop(
     desktop: String,
     mut rx: watch::Receiver<bool>,
     refresh: Duration,
+    call_timeout: Duration,
 ) {
     let retry = refresh.min(PRESENCE_RETRY);
     let mut held = false;
+    // A call timed out: it may still land at privd later, so the current state is sent again at
+    // once (a stalled `true` that lands after a later `false` must not keep the cap on).
+    let mut resend = false;
     // Consecutive failures of the current state's call.
     let mut failed = 0u32;
     loop {
         let wait = match (held, failed) {
+            _ if resend => None,
             (true, 0) => Some(refresh),
             (true, _) => Some(retry),
             (false, n) if n > 0 && n <= PRESENCE_FALSE_RETRIES => Some(retry),
             (false, _) => None,
         };
         let changed = match wait {
+            None if resend => {
+                resend = false;
+                held = *rx.borrow_and_update();
+                None
+            }
             Some(d) => tokio::select! {
                 r = rx.changed() => Some(r),
                 () = tokio::time::sleep(d) => None,
@@ -405,12 +418,7 @@ async fn presence_loop(
             // Time: the refresh, or the retry of a call that failed.
             None => {}
         }
-        match tokio::time::timeout(
-            PRESENCE_CALL_TIMEOUT,
-            privd.set_client_presence(&desktop, held),
-        )
-        .await
-        {
+        match tokio::time::timeout(call_timeout, privd.set_client_presence(&desktop, held)).await {
             Ok(Ok(_)) => failed = 0,
             Ok(Err(e)) => {
                 failed = failed.saturating_add(1);
@@ -420,6 +428,7 @@ async fn presence_loop(
             }
             Err(_) => {
                 failed = failed.saturating_add(1);
+                resend = held || failed <= PRESENCE_FALSE_RETRIES;
                 if failed == 1 {
                     tracing::warn!(held, "SetClientPresence timed out; it is tried again");
                 }

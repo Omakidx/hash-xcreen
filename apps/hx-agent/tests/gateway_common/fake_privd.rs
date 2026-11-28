@@ -58,6 +58,8 @@ pub struct State {
     pub presence_calls: Vec<(String, bool)>,
     /// Answer `SetClientPresence` with an error (privd failing there must not touch a session).
     pub presence_fail: bool,
+    /// Delay before answering `SetClientPresence` (milliseconds; the call is recorded first).
+    pub presence_delay_ms: u64,
     /// Process a request fully, then close the connection without answering (privd dying
     /// mid-call).
     pub close_after_request: bool,
@@ -413,6 +415,12 @@ fn serve(mut stream: UnixStream, state: Arc<Mutex<State>>, conn: u32) {
             C::SetClientPresence(r) => {
                 let mut s = state.lock().unwrap();
                 s.presence_calls.push((r.desktop_id, r.active));
+                let delay = s.presence_delay_ms;
+                drop(s);
+                if delay > 0 {
+                    std::thread::sleep(Duration::from_millis(delay));
+                }
+                let s = state.lock().unwrap();
                 if s.presence_fail {
                     error(pb::ErrorCode::Internal, pb::ErrorDetail::Unspecified, false)
                 } else {

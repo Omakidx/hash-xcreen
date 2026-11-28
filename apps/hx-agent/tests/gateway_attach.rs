@@ -223,3 +223,40 @@ async fn privd_failing_on_presence_never_affects_the_session() {
     cb.send_control(&view_config()).await.unwrap();
     assert!(eventually(|| async { env.gw.sessions().has_active_client().await }).await);
 }
+
+/// A call that times out may still land at privd later: the current state is sent again at once,
+/// without waiting for the refresh, so a stalled `true` behind a later `false` cannot stand.
+#[tokio::test]
+async fn a_timed_out_presence_call_is_followed_at_once_by_the_current_state() {
+    let env = Env::start_with(EnvOptions {
+        presence_refresh_ms: Some(60_000),
+        presence_timeout_ms: Some(150),
+        ..EnvOptions::default()
+    })
+    .await;
+    env.privd.with(|s| s.presence_delay_ms = 500);
+    let a = new_key();
+    env.pair(&a, "alice").await;
+    env.set_pin(PIN).await;
+    let ca = env.login(&a, "alice", PIN).await;
+    ca.send_control(&view_config()).await.unwrap();
+    // The first `true` times out; the state is sent again at once (the refresh is a minute away
+    // and the retry 30 s).
+    assert!(
+        eventually(|| async { presence_count(&env, true) >= 2 }).await,
+        "{:?}",
+        env.privd.with(|s| s.presence_calls.clone())
+    );
+    // The client leaves while calls stall: the resend carries the new state.
+    ca.close(CloseCode::NoError, "bye").await;
+    assert!(eventually(|| async { presence_count(&env, false) >= 1 }).await);
+    env.privd.with(|s| s.presence_delay_ms = 0);
+    assert!(
+        eventually(|| async {
+            env.privd.with(|s| s.presence_calls.last().cloned())
+                == Some(("main".to_string(), false))
+        })
+        .await
+    );
+    assert!(!env.gw.sessions().has_active_client().await);
+}
