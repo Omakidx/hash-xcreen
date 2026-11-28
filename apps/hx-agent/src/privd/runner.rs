@@ -169,6 +169,21 @@ impl CommandRunner for SystemRunner {
     }
 }
 
+/// Stack of the three helper threads of a command. `mlockall(MCL_FUTURE)` locks a thread's whole stack
+/// when it is made (ipc.md section 36, decision 24), and these threads need little: `read_capped`
+/// keeps an 8 KiB buffer, the others only call `write_all`. No recursion, no large locals.
+const HELPER_STACK: usize = 64 * 1024;
+
+fn spawn_small<T: Send + 'static>(
+    name: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<std::thread::JoinHandle<T>> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(HELPER_STACK)
+        .spawn(f)
+}
+
 fn read_capped(mut r: impl Read, cap: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
@@ -201,20 +216,23 @@ pub fn run_blocking(p: &Program) -> io::Result<RunOutput> {
         .stderr(Stdio::piped());
     let cap = p.tool.output_cap();
     let mut child = cmd.spawn()?;
-    let stdin_thread = child.stdin.take().map(|mut si| {
-        let data = p.stdin.clone().unwrap_or_default();
-        std::thread::spawn(move || {
-            let _ = si.write_all(&data);
-        })
-    });
-    let out_thread = child
-        .stdout
-        .take()
-        .map(|o| std::thread::spawn(move || read_capped(o, cap)));
-    let err_thread = child
-        .stderr
-        .take()
-        .map(|o| std::thread::spawn(move || read_capped(o, cap)));
+    let stdin_thread = match child.stdin.take() {
+        Some(mut si) => {
+            let data = p.stdin.clone().unwrap_or_default();
+            Some(spawn_small("hx-run-stdin", move || {
+                let _ = si.write_all(&data);
+            })?)
+        }
+        None => None,
+    };
+    let out_thread = match child.stdout.take() {
+        Some(o) => Some(spawn_small("hx-run-stdout", move || read_capped(o, cap))?),
+        None => None,
+    };
+    let err_thread = match child.stderr.take() {
+        Some(o) => Some(spawn_small("hx-run-stderr", move || read_capped(o, cap))?),
+        None => None,
+    };
     let started = Instant::now();
     let (status, timed_out) = loop {
         match child.try_wait()? {
@@ -258,6 +276,17 @@ mod tests {
         ] {
             assert!(t.candidates().iter().all(|p| p.starts_with('/')));
         }
+    }
+
+    #[test]
+    fn a_large_output_is_read_in_full_up_to_the_cap_on_the_small_stacks() {
+        let out = read_capped(std::io::repeat(b'x').take(1 << 20), 64 * 1024);
+        assert_eq!(out.len(), 64 * 1024);
+        let h = spawn_small("t", || {
+            read_capped(std::io::repeat(7).take(3 << 20), 4 << 20)
+        })
+        .unwrap();
+        assert_eq!(h.join().unwrap().len(), 3 << 20);
     }
 
     #[test]
