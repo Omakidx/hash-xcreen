@@ -1052,19 +1052,56 @@ impl Rig {
         }
     }
 
-    /// Waits for the outcome, with a real-time bound.
-    pub async fn outcome(&self, h: &JobHandle) -> Arc<JobOutcome> {
-        tokio::time::timeout(Duration::from_secs(30), h.finished())
-            .await
-            .expect("the job did not finish in 30 s")
+    /// Like [`Rig::advance`] with a real pause of `pause_ms` after each step, for tests whose
+    /// peers must answer a ping within a few steps even on a host under load: the clock
+    /// moves 5 s at a time and the peer has `45 s / 5 s * pause_ms` of real time to answer.
+    pub async fn advance_paced(&self, total_ms: u64, step_ms: u64, pause_ms: u64) {
+        let mut left = total_ms;
+        while left > 0 {
+            let s = left.min(step_ms);
+            self.mono.advance_ms(s);
+            left -= s;
+            tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+        }
     }
 
-    /// Polls `f` until it is true (real time, at most 20 s).
+    /// [`Rig::advance_until_done`] with a real pause after each step (see
+    /// [`Rig::advance_paced`]).
+    pub async fn advance_until_done_paced(
+        &self,
+        h: &JobHandle,
+        step_ms: u64,
+        pause_ms: u64,
+        max_steps: usize,
+    ) {
+        for _ in 0..max_steps {
+            if h.status().state == hx_agent::privd::backup::JobState::Finished {
+                return;
+            }
+            self.mono.advance_ms(step_ms);
+            tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+        }
+    }
+
+    /// Waits for the outcome, with a real-time bound (generous: the host may be loaded).
+    pub async fn outcome(&self, h: &JobHandle) -> Arc<JobOutcome> {
+        tokio::time::timeout(Duration::from_secs(90), h.finished())
+            .await
+            .expect("the job did not finish in 90 s")
+    }
+
+    /// Polls `f` until it is true (real time, at most 60 s: the host may be loaded).
     pub async fn until(&self, what: &str, f: impl Fn() -> bool) {
+        self.until_for(what, 60, f).await;
+    }
+
+    /// [`Rig::until`] with a chosen ceiling in seconds (a stress test that moves a lot of data
+    /// through privd's loop needs far longer than 60 s on a host busy with other work).
+    pub async fn until_for(&self, what: &str, secs: u64, f: impl Fn() -> bool) {
         let t = Instant::now();
         while !f() {
             assert!(
-                t.elapsed() < Duration::from_secs(20),
+                t.elapsed() < Duration::from_secs(secs),
                 "timed out waiting for {what}"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
