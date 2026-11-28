@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -469,8 +469,16 @@ pub enum Seen {
     Hello,
     Open(String),
     Request(String),
-    Data { stream: u64, len: usize, end: bool },
+    Data {
+        stream: u64,
+        len: usize,
+        end: bool,
+    },
     CancelRequest(u64),
+    /// A `Quota` request (privd's own).
+    Quota,
+    /// A `SetUploadRate` request with this rate (privd's own).
+    Rate(u64),
     Bye,
 }
 
@@ -482,6 +490,12 @@ pub enum DriveCmd {
     CutClose,
     /// Write this many `Ping` frames at once, then stop reading for a while.
     FloodPings(usize),
+    /// Answer the uploads that `hold_writes` held (as committed).
+    ReleaseWrites,
+    /// Answer the `SetUploadRate` requests that `hold_rates` held.
+    ReleaseRates,
+    /// Answer the `Quota` request that `hold_quota` held.
+    ReleaseQuota,
 }
 
 #[derive(Default)]
@@ -513,6 +527,16 @@ pub struct DriveKnobs {
     /// A `Write` is answered with this error as soon as the request arrives (before any data):
     /// an upload that the helper aborts.
     pub early_write_error: Option<ErrorClass>,
+    /// What `Quota` answers: `(limit, usage, usage_in_trash)`; `None` is `(0, 0, 0)`, unlimited.
+    pub quota: Option<(u64, u64, u64)>,
+    /// `Quota` is answered with this error.
+    pub quota_error: Option<ErrorClass>,
+    /// `Quota` is held until `DriveCmd::ReleaseQuota`.
+    pub hold_quota: bool,
+    /// `SetUploadRate` is answered with this error.
+    pub rate_error: Option<ErrorClass>,
+    /// `SetUploadRate` answers are held until `DriveCmd::ReleaseRates`.
+    pub hold_rates: bool,
 }
 
 pub struct DriveCtl {
@@ -523,9 +547,32 @@ pub struct DriveCtl {
     pub cmd: mpsc::Sender<DriveCmd>,
     pub opens: Arc<Mutex<Vec<pb::OpenRepo>>>,
     pub connections: Arc<Mutex<usize>>,
+    /// The most requests of privd's own (`Quota`, `SetUploadRate`) that were outstanding at once.
+    pub own_max: Arc<AtomicUsize>,
+    /// The most `SetUploadRate` requests that were outstanding at once.
+    pub rate_max: Arc<AtomicUsize>,
 }
 
 impl DriveCtl {
+    /// The rates privd sent with `SetUploadRate`, in order.
+    pub fn rates(&self) -> Vec<u64> {
+        self.seen()
+            .into_iter()
+            .filter_map(|s| match s {
+                Seen::Rate(r) => Some(r),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// How many `Quota` requests privd sent.
+    pub fn quotas(&self) -> usize {
+        self.seen()
+            .iter()
+            .filter(|s| matches!(s, Seen::Quota))
+            .count()
+    }
+
     pub fn seen(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
     }
@@ -560,21 +607,27 @@ fn start_drive(socket: PathBuf) -> DriveCtl {
         cmd: tx,
         opens: Arc::default(),
         connections: Arc::default(),
+        own_max: Arc::default(),
+        rate_max: Arc::default(),
     };
-    let (store, seen, knobs, mute, opens, conns) = (
+    let (store, seen, knobs, mute, opens, conns, own_max, rate_max) = (
         ctl.store.clone(),
         ctl.seen.clone(),
         ctl.knobs.clone(),
         ctl.mute.clone(),
         ctl.opens.clone(),
         ctl.connections.clone(),
+        ctl.own_max.clone(),
+        ctl.rate_max.clone(),
     );
     std::thread::spawn(move || {
         let rx = rx;
         for conn in listener.incoming() {
             let Ok(conn) = conn else { return };
             *conns.lock().unwrap() += 1;
-            serve_drive(conn, &store, &seen, &knobs, &mute, &opens, &rx);
+            serve_drive(
+                conn, &store, &seen, &knobs, &mute, &opens, &rx, &own_max, &rate_max,
+            );
         }
     });
     ctl
@@ -588,6 +641,8 @@ fn serve_drive(
     mute: &Arc<AtomicBool>,
     opens: &Arc<Mutex<Vec<pb::OpenRepo>>>,
     cmds: &mpsc::Receiver<DriveCmd>,
+    own_max: &Arc<AtomicUsize>,
+    rate_max: &Arc<AtomicUsize>,
 ) {
     let mut p = Peer::new(conn, Endpoint::DriveHelper);
     p.mute = mute.clone();
@@ -596,6 +651,11 @@ fn serve_drive(
     let mut uploads: HashMap<u64, (pb::Write, Vec<u8>)> = HashMap::new();
     let mut held_lists: Vec<(u64, ObjectType)> = Vec::new();
     let mut aborted: Vec<u64> = Vec::new();
+    // Privd's own requests that are outstanding: `(id, is_rate)`; the held ones wait for a command.
+    let mut own_out: Vec<(u64, bool)> = Vec::new();
+    let mut held_writes: Vec<u64> = Vec::new();
+    let mut held_rates: Vec<u64> = Vec::new();
+    let mut held_quota: Option<u64> = None;
     loop {
         while let Ok(c) = cmds.try_recv() {
             match c {
@@ -619,6 +679,32 @@ fn serve_drive(
                     // Not reading: the peer that floods does not look at what comes back.
                     std::thread::sleep(Duration::from_secs(20));
                     return;
+                }
+                DriveCmd::ReleaseWrites => {
+                    for stream in std::mem::take(&mut held_writes) {
+                        if let Some((w, buf)) = uploads.remove(&stream) {
+                            store
+                                .lock()
+                                .unwrap()
+                                .insert((w.object_type, w.id.to_vec()), buf);
+                            let _ = p.send(F::Response(pb::RepoResponse {
+                                req_id: stream,
+                                result: Some(pb::repo_response::Result::Done(pb::Done {})),
+                            }));
+                        }
+                    }
+                }
+                DriveCmd::ReleaseRates => {
+                    for id in std::mem::take(&mut held_rates) {
+                        own_out.retain(|(i, _)| *i != id);
+                        answer_rate(&mut p, id, knobs);
+                    }
+                }
+                DriveCmd::ReleaseQuota => {
+                    if let Some(id) = held_quota.take() {
+                        own_out.retain(|(i, _)| *i != id);
+                        answer_quota(&mut p, id, knobs);
+                    }
                 }
                 DriveCmd::CutClose => {
                     // The prefix of a frame that never completes.
@@ -669,6 +755,7 @@ fn serve_drive(
                         };
                         if hold {
                             uploads.insert(stream, (w, buf));
+                            held_writes.push(stream);
                             continue;
                         }
                         if let Some((_, class)) = fail {
@@ -708,6 +795,11 @@ fn serve_drive(
                 Some(F::CancelRequest(c)) => {
                     note(Seen::CancelRequest(c.req_id));
                     held_lists.retain(|(id, _)| *id != c.req_id);
+                    own_out.retain(|(i, _)| *i != c.req_id);
+                    held_rates.retain(|i| *i != c.req_id);
+                    if held_quota == Some(c.req_id) {
+                        held_quota = None;
+                    }
                     let was_upload = uploads.remove(&c.req_id).is_some();
                     if was_upload {
                         aborted.push(c.req_id);
@@ -852,13 +944,75 @@ fn serve_drive(
                             }));
                             let _ = p.send_data(id, true, &part);
                         }
-                        Op::Quota(_) | Op::SetUploadRate(_) => err(&mut p, ErrorClass::Internal),
+                        Op::Quota(_) => {
+                            note(Seen::Quota);
+                            own_out.push((id, false));
+                            own_max.fetch_max(own_out.len(), Ordering::SeqCst);
+                            if knobs.lock().unwrap().hold_quota {
+                                held_quota = Some(id);
+                            } else {
+                                own_out.retain(|(i, _)| *i != id);
+                                answer_quota(&mut p, id, knobs);
+                            }
+                        }
+                        Op::SetUploadRate(r) => {
+                            note(Seen::Rate(r.bytes_per_s));
+                            own_out.push((id, true));
+                            own_max.fetch_max(own_out.len(), Ordering::SeqCst);
+                            rate_max.fetch_max(
+                                own_out.iter().filter(|(_, rate)| *rate).count(),
+                                Ordering::SeqCst,
+                            );
+                            if knobs.lock().unwrap().hold_rates {
+                                held_rates.push(id);
+                            } else {
+                                own_out.retain(|(i, _)| *i != id);
+                                answer_rate(&mut p, id, knobs);
+                            }
+                        }
                     }
                 }
                 _ => {}
             },
         }
     }
+}
+
+fn answer_quota(p: &mut Peer, id: u64, knobs: &Arc<Mutex<DriveKnobs>>) {
+    let (q, e) = {
+        let k = knobs.lock().unwrap();
+        (k.quota.unwrap_or((0, 0, 0)), k.quota_error)
+    };
+    let result = match e {
+        Some(c) => pb::repo_response::Result::Error(pb::RepoError {
+            class: c as i32,
+            retry_after_ms: 0,
+        }),
+        None => pb::repo_response::Result::QuotaResult(pb::QuotaResult {
+            limit: q.0,
+            usage: q.1,
+            usage_in_trash: q.2,
+        }),
+    };
+    let _ = p.send(F::Response(pb::RepoResponse {
+        req_id: id,
+        result: Some(result),
+    }));
+}
+
+fn answer_rate(p: &mut Peer, id: u64, knobs: &Arc<Mutex<DriveKnobs>>) {
+    let e = knobs.lock().unwrap().rate_error;
+    let result = match e {
+        Some(c) => pb::repo_response::Result::Error(pb::RepoError {
+            class: c as i32,
+            retry_after_ms: 0,
+        }),
+        None => pb::repo_response::Result::Done(pb::Done {}),
+    };
+    let _ = p.send(F::Response(pb::RepoResponse {
+        req_id: id,
+        result: Some(result),
+    }));
 }
 
 fn answer_list(

@@ -35,6 +35,7 @@ use super::slot::{
     hex, kind_name, parse_hex32, remove_record,
 };
 use super::spec::{BuildCtx, JobSecrets, JobSpec, SpecError, build_job};
+use super::upload::UploadPolicy;
 use super::worker_link;
 use super::{
     Alert, AlertKind, BackupConfig, BackupEnv, Failure, JOB_FRAME_SLOTS, JobOutcome, JobState,
@@ -246,6 +247,8 @@ struct Inner<H: BackupHost, E: BackupEnv> {
     retried_at: Mutex<HashMap<String, u64>>,
     /// One recovery run at a time.
     recovery_run: tokio::sync::Mutex<()>,
+    /// Client presence per desktop and the uplink estimate (ipc.md section 29).
+    upload: Arc<UploadPolicy>,
 }
 
 /// The runner. Cloning shares it.
@@ -280,6 +283,17 @@ pub struct RecoveryState {
     pub repeats: u32,
     /// Whether the last run changed the set of failures (the back-off starts again).
     pub changed: bool,
+}
+
+/// The upload cap of a desktop as `BackupStatus` shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadStatus {
+    /// A client holds the desktop (as of now).
+    pub client_active: bool,
+    /// The cap applied to the desktop's Drive session, bytes a second (0 = unlimited).
+    pub cap_bps: u64,
+    /// The uplink estimate, bytes a second (0 = none yet).
+    pub uplink_estimate_bps: u64,
 }
 
 /// What [`JobRunner::cancel_job`] did.
@@ -400,6 +414,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         mono: Arc<dyn super::clock::Monotonic>,
     ) -> Self {
         let dirs = BackupDirs::new(&cfg.state_dir);
+        let upload = Arc::new(UploadPolicy::load(dirs.clone(), mono.clone(), env.as_ref()));
         Self {
             inner: Arc::new(Inner {
                 cfg,
@@ -417,7 +432,32 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
                 recovery: Mutex::new(RecoveryState::default()),
                 retried_at: Mutex::new(HashMap::new()),
                 recovery_run: tokio::sync::Mutex::new(()),
+                upload,
             }),
+        }
+    }
+
+    /// The upload cap's policy: presence per desktop and the uplink estimate.
+    pub fn upload(&self) -> &Arc<UploadPolicy> {
+        &self.inner.upload
+    }
+
+    /// `SetClientPresence`: whether a client holds `desktop`. Returns the cap now applied to the
+    /// desktop's Drive session, bytes a second (0 = unlimited). The caller checked that privd
+    /// manages the desktop.
+    pub fn set_client_presence(&self, desktop: &str, active: bool) -> u64 {
+        self.inner
+            .upload
+            .set_presence(self.inner.env.as_ref(), desktop, active)
+    }
+
+    /// What `BackupStatus.upload` shows for `desktop`.
+    pub fn upload_status(&self, desktop: &str) -> UploadStatus {
+        let p = &self.inner.upload;
+        UploadStatus {
+            client_active: p.client_active(desktop),
+            cap_bps: p.wanted(desktop),
+            uplink_estimate_bps: p.estimate().unwrap_or(0),
         }
     }
 
@@ -708,6 +748,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
                 }
                 lock(&i.history).remove(d);
                 lock(&i.last).remove(d);
+                i.upload.forget(d);
             }
         }
         rep
@@ -1513,6 +1554,7 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
             deadline,
             reporter,
         );
+        s.set_upload(i.upload.clone(), desktop.clone());
         let recorded = Arc::new(AtomicBool::new(false));
         if kind == JobKind::Backup {
             let dirs = i.dirs.clone();
@@ -1562,6 +1604,8 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
         match drive_link::open(&mut s, &i.cfg.drive_socket, &open, raw).await {
             Err(f) => setup = Some(f),
             Ok(()) => {
+                // The session may now send requests of its own, the cap first.
+                s.open_done();
                 // The Drive helper has just used the token: it works, so the host no longer needs
                 // the user to reconnect Drive (ipc.md section 26, decision 20). Only privd can
                 // prove it, which is why gatewayd cannot clear the flag.
@@ -1666,6 +1710,8 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
                 Err(f) => setup = Some(f),
             }
         }
+        // What the uplink meter holds is folded into the estimate (ipc.md section 29).
+        s.finish_uplink();
         // A helper whose worker ended in order (a result of any kind, no failure without grace)
         // is waited for; any other is stopped by force.
         let graceful = end
