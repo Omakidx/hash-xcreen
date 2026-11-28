@@ -586,11 +586,6 @@ impl<H: BackupHost, E: BackupEnv> Recovery<'_, H, E> {
         }
         if rep.complete {
             for id in desktops {
-                // The history belongs to the desktop's records (ipc.md section 35); it is
-                // informational, so a failure to remove it does not fail the teardown.
-                if let Ok(p) = self.dirs.history_path(id) {
-                    let _ = remove_record(&p);
-                }
                 for p in [self.dirs.job_path(id), self.dirs.resume_path(id)]
                     .into_iter()
                     .flatten()

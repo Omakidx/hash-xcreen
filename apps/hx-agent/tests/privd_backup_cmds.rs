@@ -2255,3 +2255,81 @@ async fn an_unreadable_history_is_audited_once_even_when_jobs_write_before_anyth
         1
     );
 }
+
+// ===== round 3 ===================================================================================
+
+async fn backed_up(rig: &Rig, desktop: &str) {
+    rig.worker(backup_ok);
+    let mut req = rig.backup_request();
+    req.desktop_id = desktop.into();
+    let h = rig.runner.start(req).await.unwrap();
+    rig.outcome(&h).await;
+    rig.until("the history", || {
+        rig.runner
+            .history(desktop)
+            .of_kind(rpb::JobKind::Backup)
+            .is_some()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_teardown_keeps_the_history_even_when_a_late_job_is_blocked() {
+    // R3-L1.
+    let rig = Rig::ready_with(&["main", "other"]).await;
+    backed_up(&rig, "main").await;
+    let p = rig.desktop_dir().join("history.json");
+    let before = std::fs::read_to_string(&p).unwrap();
+    // A second job that ignores the cancel, and a teardown that cannot complete.
+    let gate = Arc::new(AtomicBool::new(false));
+    let g2 = gate.clone();
+    rig.worker(move |w| {
+        w.poll_every(Duration::from_millis(10));
+        while !g2.load(Ordering::SeqCst) {
+            if w.pump().is_err() {
+                return;
+            }
+        }
+        backup_ok(w);
+    });
+    run(&rig, gw()).await.unwrap();
+    in_state(&rig, hx_agent::privd::backup::JobState::Running).await;
+    rig.host.set_list_fails(true);
+    let runner = rig.runner.clone();
+    let td =
+        tokio::spawn(async move { runner.teardown_cleanup(&["main".to_string()], false).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    rig.advance(120_000, 10_000).await;
+    let rep = td.await.unwrap();
+    assert!(!rep.complete, "the teardown could not list: {rep:?}");
+    gate.store(true, Ordering::SeqCst);
+    rig.until("the late job to leave", || {
+        rig.runner.current("main").is_none()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The late job was blocked, and the teardown that failed removed nothing.
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), before);
+    assert_eq!(rig.runner.history("main").last.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_uninstall_that_keeps_the_desktops_keeps_every_history() {
+    let rig = Rig::ready_with(&["main", "other"]).await;
+    backed_up(&rig, "main").await;
+    backed_up(&rig, "other").await;
+    let other = rig.cfg.state_dir.join("backup/other/history.json");
+    assert!(rig.desktop_dir().join("history.json").exists() && other.exists());
+    let ids = vec!["main".to_string(), "other".to_string()];
+    let rep = rig.runner.teardown_cleanup_with(&ids, true, false).await;
+    assert!(rep.complete, "{rep:?}");
+    assert!(rig.desktop_dir().join("history.json").exists() && other.exists());
+    assert_eq!(rig.runner.history("main").last.len(), 1);
+    assert_eq!(rig.runner.history("other").last.len(), 1);
+    // The destroying uninstall (and a completed DestroyDesktop) removes them.
+    let rep = rig.runner.teardown_cleanup_with(&ids, true, true).await;
+    assert!(rep.complete);
+    assert!(!rig.desktop_dir().join("history.json").exists() && !other.exists());
+    assert!(rig.runner.history("main").last.is_empty());
+    assert!(rig.runner.history("other").last.is_empty());
+}

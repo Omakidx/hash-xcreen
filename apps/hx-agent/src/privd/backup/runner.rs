@@ -619,6 +619,19 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
     /// 60 s), then removes the helpers, restore targets (resumable or not) and sockets of the
     /// scope and the job and resume records of `desktops` (ipc.md section 35).
     pub async fn teardown_cleanup(&self, desktops: &[String], all: bool) -> RecoveryReport {
+        self.teardown_cleanup_with(desktops, all, true).await
+    }
+
+    /// [`JobRunner::teardown_cleanup`] with a choice for the history: `remove_history` false (an
+    /// uninstall that keeps the desktops) leaves `history.json` of every desktop alone. When it
+    /// is true the history of a desktop is removed only if the teardown completed, so a failed
+    /// teardown (the desktop stays) keeps it.
+    pub async fn teardown_cleanup_with(
+        &self,
+        desktops: &[String],
+        all: bool,
+        remove_history: bool,
+    ) -> RecoveryReport {
         let i = &self.inner;
         {
             // Under the history write lock: a write that already passed its generation check
@@ -632,16 +645,6 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
                 for d in desktops {
                     *g.1.entry(d.clone()).or_insert(0) += 1;
                 }
-            }
-            let mut gone: Vec<String> = desktops.to_vec();
-            if all {
-                gone.extend(i.env.desktops());
-            }
-            for d in &gone {
-                if let Ok(p) = i.dirs.history_path(d) {
-                    let _ = remove_record(&p);
-                }
-                lock(&i.history).remove(d);
             }
         }
         let mut jobs = Vec::new();
@@ -694,17 +697,17 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
                 }
             }
         }
-        // The files were removed with the records; the cache must not bring them back.
-        {
-            let mut h = lock(&i.history);
-            if all {
-                h.clear();
-                lock(&i.last).clear();
-            } else {
-                for d in desktops {
-                    h.remove(d);
-                    lock(&i.last).remove(d);
+        // The desktops are gone: so is their history, the file and the cache, under the history
+        // write lock (late jobs are blocked by the generation bumped above). A teardown that
+        // did not complete, or one that keeps the desktops, leaves the history alone.
+        if remove_history && rep.complete {
+            let _io = lock(&i.history_io);
+            for d in desktops {
+                if let Ok(p) = i.dirs.history_path(d) {
+                    let _ = remove_record(&p);
                 }
+                lock(&i.history).remove(d);
+                lock(&i.last).remove(d);
             }
         }
         rep

@@ -155,7 +155,16 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
     /// (ipc.md section 35): the active job is cancelled and awaited, then the helpers, restore
     /// targets, sockets and records of `desktops` are removed.
     pub async fn backup_teardown(&self, desktops: &[String], all: bool) {
-        let rep = self.backup.teardown_cleanup(desktops, all).await;
+        self.backup_teardown_with(desktops, all, true).await;
+    }
+
+    /// [`Daemon::backup_teardown`] that leaves the desktops' history alone when
+    /// `remove_history` is false (an uninstall that keeps the desktops).
+    pub async fn backup_teardown_with(&self, desktops: &[String], all: bool, remove_history: bool) {
+        let rep = self
+            .backup
+            .teardown_cleanup_with(desktops, all, remove_history)
+            .await;
         if !rep.complete {
             log::error("the backup cleanup before the teardown was incomplete");
         }
