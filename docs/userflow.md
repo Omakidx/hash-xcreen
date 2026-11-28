@@ -44,7 +44,7 @@ flowchart TD
 5. **Backups** *(Phase 2; the Phase 1 app has no Backups step and records backups as off)*:
    - **Connect Google Drive** opens the user's normal browser for Google sign-in; the app returns to the wizard when done. Can be skipped.
    - Schedule: every 12h, every 24h, or off; backup times (for example 03:00 and 15:00).
-   - Retention: defaults shown, editable (every 12h keeps the latest 14, 4 weekly and 6 monthly; every 24h keeps 7 daily, 4 weekly and 6 monthly, architecture §9.7).
+   - Retention: defaults shown, editable (every 12h keeps one per 12 hours for 7 days, 4 weekly and 6 monthly; every 24h keeps 7 daily, 4 weekly and 6 monthly, architecture §9.7).
    - Estimated size: "About 6.2 GB first backup, then about 50–300 MB per backup", with a warning if Drive does not have room.
    - **Recovery key**: shown once. The user saves it and re-types a few of its words to continue.
 6. **Resources**: CPU, memory and disk sliders limited to what the server has. Advanced: port, and a domain (recorded only for now). *Enable web access* is a Phase 3 control and is hidden in Phase 1.
