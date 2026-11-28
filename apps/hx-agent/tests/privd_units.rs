@@ -127,9 +127,9 @@ fn the_service_is_root_hardened_and_matches_the_daemons_paths() {
     // ipc.md 5.2: mlockall must succeed and no core file.
     assert_eq!(one(&u, "Service", "LimitMEMLOCK"), "infinity");
     assert_eq!(one(&u, "Service", "LimitCORE"), "0");
-    // Decision 24: a hard cap from the measurement (2 x (286 + 128) MiB, rounded up to 64 MiB), and no
+    // Decision 24: a hard cap from the measurement (2 x (284 + 192) MiB, rounded up to 1 GiB), and no
     // MemoryHigh (locked pages cannot be reclaimed) or swap setting (mlockall already prevents swap).
-    assert_eq!(one(&u, "Service", "MemoryMax"), "832M");
+    assert_eq!(one(&u, "Service", "MemoryMax"), "1G");
     for k in ["MemoryHigh", "MemorySwapMax", "MemoryLow", "MemoryMin"] {
         assert!(!u["Service"].contains_key(k), "{k} must not be set");
     }
