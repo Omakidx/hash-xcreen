@@ -546,7 +546,12 @@ impl<E: BackupEnv> Session<E> {
     /// delivered or on its way. An upload that is busy meanwhile says nothing about the uplink.
     fn capped_now(&self) -> bool {
         let wanted = self.upload.as_ref().map_or(0, |(p, d)| p.wanted(d));
-        wanted != 0 || self.rate_applied != 0 || self.rate_inflight.is_some_and(|(_, r)| r != 0)
+        // While the daily-limit gate is paused the helper is not uploading: that time is not
+        // uplink time either, so a pause counts as a cap.
+        wanted != 0
+            || self.rate_applied != 0
+            || self.rate_inflight.is_some_and(|(_, r)| r != 0)
+            || self.pause_end_mono.is_some()
     }
 
     /// Brings the Drive helper's rate to the wanted one: at most one `SetUploadRate`

@@ -95,6 +95,7 @@ async fn an_active_client_caps_the_job_at_the_default_and_the_cap_lifts_60_s_aft
     // Right after OpenRepo's Done, with the cap.
     running(&rig).await;
     rates_are(&rig, &[DEFAULT_CAP]).await;
+    running(&rig).await;
     let seen = rig.drive.seen();
     let open = seen
         .iter()
@@ -134,6 +135,7 @@ async fn a_client_that_returns_within_the_minute_never_lifts_the_cap() {
     rig.worker(gated(gate.clone(), backup_ok));
     let h = rig.runner.start(rig.backup_request()).await.unwrap();
     rates_are(&rig, &[DEFAULT_CAP]).await;
+    running(&rig).await;
     rig.runner.set_client_presence("main", false);
     rig.advance(40_000, 5_000).await;
     assert_eq!(rig.runner.set_client_presence("main", true), DEFAULT_CAP);
@@ -153,6 +155,7 @@ async fn a_presence_that_is_not_refreshed_expires_after_15_minutes_and_the_cap_l
     rig.worker(gated(gate.clone(), backup_ok));
     let h = rig.runner.start(rig.backup_request()).await.unwrap();
     rates_are(&rig, &[DEFAULT_CAP]).await;
+    running(&rig).await;
     // A refresh at 10 minutes starts the 15 minutes again.
     rig.advance(10 * 60_000, 15_000).await;
     rig.runner.set_client_presence("main", true);
@@ -228,6 +231,7 @@ async fn a_new_rate_waits_for_the_one_outstanding_and_only_the_newest_is_sent() 
     let h = rig.runner.start(rig.backup_request()).await.unwrap();
     // The first rate is sent and not answered.
     rates_are(&rig, &[DEFAULT_CAP]).await;
+    running(&rig).await;
     // The wanted rate changes twice while it is outstanding (a measurement each time).
     let up = rig.runner.upload().clone();
     up.add_sample(rig.env.as_ref(), 640 * MIB, 60_000);
@@ -260,6 +264,7 @@ async fn an_error_answer_to_set_upload_rate_is_audited_and_the_job_goes_on() {
     rig.worker(gated(gate.clone(), backup_ok));
     let h = rig.runner.start(rig.backup_request()).await.unwrap();
     rates_are(&rig, &[DEFAULT_CAP]).await;
+    running(&rig).await;
     rig.until("the refusal to be audited", || {
         rig.audit().contains("refused SetUploadRate")
     })
@@ -287,6 +292,7 @@ async fn the_guard_timer_applies_to_a_set_upload_rate_that_is_never_answered() {
     rig.worker(gated(gate, backup_ok));
     let h = rig.runner.start(rig.backup_request()).await.unwrap();
     rates_are(&rig, &[DEFAULT_CAP]).await;
+    running(&rig).await;
     // 31 minutes without a sign of life from the helper (it answers `Ping`, which is not one of
     // the signs of section 32): the request is stale and the Drive session is lost.
     rig.advance_until_done(&h, 15_000, 140).await;
@@ -450,6 +456,7 @@ async fn an_upload_that_was_capped_is_not_measured() {
     rig.advance(30_000, 5_000).await;
     rig.runner.set_client_presence("main", true);
     rates_are(&rig, &[DEFAULT_CAP]).await;
+    running(&rig).await;
     rig.advance(31_000, 5_000).await;
     rig.drive.knobs.lock().unwrap().hold_writes = false;
     rig.drive.cmd.send(DriveCmd::ReleaseWrites).unwrap();
@@ -588,4 +595,58 @@ async fn a_daily_limit_pause_or_a_retry_during_an_upload_spoils_its_measurement(
         assert!(rig.outcome(&h).await.result.is_ok(), "{}", rig.audit());
         assert_eq!(rig.runner.upload().estimate(), None, "{kind:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_that_becomes_busy_during_a_pause_is_not_measured() {
+    let rig = Rig::ready().await;
+    {
+        let mut k = rig.drive.knobs.lock().unwrap();
+        k.hold_writes = true;
+    }
+    let data = Arc::new(body(65 * MIB as usize, 13));
+    // Nothing is in flight when the pause starts: the worker writes the pack only after it, so
+    // the pack becomes busy during the pause.
+    let go = Arc::new(AtomicBool::new(false));
+    let go2 = go.clone();
+    rig.worker(move |w| {
+        w.poll_every(Duration::from_millis(10));
+        while !go2.load(Ordering::SeqCst) && !w.cancelled {
+            if w.pump().is_err() {
+                return;
+            }
+        }
+        pack_worker(data.clone())(w);
+    });
+    let h = rig.runner.start(rig.backup_request()).await.unwrap();
+    running(&rig).await;
+    rig.drive
+        .cmd
+        .send(DriveCmd::Event(pb::Event {
+            kind: pb::EventKind::PausedDailyLimit as i32,
+            until_ms: 0,
+            error_class: 0,
+        }))
+        .unwrap();
+    rig.until("the pause", || h.status().paused_until_ms.is_some())
+        .await;
+    // No upload was busy at the pause, so the spoil of the event hit nothing: only the pause
+    // itself says that this time is not uplink time.
+    go.store(true, Ordering::SeqCst);
+    upload_is_in(&rig).await;
+    rig.advance(61_000, 5_000).await;
+    rig.drive
+        .cmd
+        .send(DriveCmd::Event(pb::Event {
+            kind: pb::EventKind::Resumed as i32,
+            until_ms: 0,
+            error_class: 0,
+        }))
+        .unwrap();
+    rig.until("the resume", || h.status().paused_until_ms.is_none())
+        .await;
+    rig.drive.knobs.lock().unwrap().hold_writes = false;
+    rig.drive.cmd.send(DriveCmd::ReleaseWrites).unwrap();
+    assert!(rig.outcome(&h).await.result.is_ok(), "{}", rig.audit());
+    assert_eq!(rig.runner.upload().estimate(), None);
 }

@@ -446,7 +446,10 @@ impl UplinkMeter {
     }
 
     fn close_run(&mut self, now: u64) {
-        if let Some((start, bytes)) = self.run.take() {
+        // A run that holds no counted bytes adds no time either: it would only lower the estimate.
+        if let Some((start, bytes)) = self.run.take()
+            && bytes > 0
+        {
             self.acc_bytes = self.acc_bytes.saturating_add(bytes);
             self.acc_ms = self.acc_ms.saturating_add(now.saturating_sub(start));
         }
@@ -648,5 +651,19 @@ mod tests {
         assert_eq!(dropped.finish(3_600_000), None);
         // What had completed before is kept (this meter closed its first run).
         assert_eq!(m.finish(200_000), Some((65 * MIB, 61_000)));
+    }
+
+    #[test]
+    fn a_run_with_no_counted_bytes_adds_no_time() {
+        let mut m = UplinkMeter::new();
+        // `a` is spoiled by a cap; `b` started before the clean moment and is never counted.
+        m.upload_started(2, 40 * MIB, 0, true);
+        m.upload_started(3, 40 * MIB, 10_000, false);
+        assert_eq!(m.upload_finished(2, true, 20_000), None);
+        // `b` finishes: a run of 60 s with no counted bytes is dropped, not added.
+        assert_eq!(m.upload_finished(3, true, 80_000), None);
+        m.upload_started(4, 65 * MIB, 100_000, false);
+        assert_eq!(m.upload_finished(4, true, 161_000), None);
+        assert_eq!(m.finish(161_000), Some((65 * MIB, 61_000)));
     }
 }

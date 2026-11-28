@@ -471,7 +471,9 @@ async fn no_answer_in_60_s_skips_the_check_cancels_the_request_and_the_job_goes_
             .all(|l| !l.starts_with("create_snapshot"))
     );
     assert!(h.status().state != JobState::Finished);
-    rig.advance_until_done(&h, 2_000, 60).await;
+    // The check times out at 60 s; the rest of the job runs in real time (the worker link needs
+    // a moment, and the clock must not run ahead of it).
+    rig.advance(2_000, 1_000).await;
     let out = rig.outcome(&h).await;
     assert!(out.result.is_ok(), "{}", rig.audit());
     assert!(
