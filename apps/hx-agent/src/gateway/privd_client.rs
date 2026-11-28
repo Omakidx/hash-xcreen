@@ -688,6 +688,25 @@ impl PrivdClient {
         }
     }
 
+    /// `SetClientPresence` (section 6.14): tells privd whether a client holds the desktop's
+    /// session, so that it can cap the backup upload (section 29). Returns the cap privd now
+    /// applies, bytes a second (0 = unlimited). privd lets `active` expire after 15 minutes, so
+    /// the caller refreshes it.
+    pub async fn set_client_presence(
+        &self,
+        desktop_id: &str,
+        active: bool,
+    ) -> Result<u64, PrivdError> {
+        let command = Command::SetClientPresence(pb::SetClientPresenceRequest {
+            desktop_id: desktop_id.to_owned(),
+            active,
+        });
+        match self.call(command, &[], None).await? {
+            pb::response::Result::SetClientPresence(r) => Ok(r.upload_cap_bps),
+            _ => Err(PrivdError::Protocol("unexpected result variant".into())),
+        }
+    }
+
     /// `GetHostInfo` (section 6.2).
     pub async fn get_host_info(&self) -> Result<pb::GetHostInfoResult, PrivdError> {
         let command = Command::GetHostInfo(pb::GetHostInfoRequest {});

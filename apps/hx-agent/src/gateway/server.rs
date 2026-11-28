@@ -100,6 +100,9 @@ pub struct StartOptions {
     /// The server-management tunables; `None` is the production values (tests lower the
     /// Argon2id cost).
     pub server_mgmt: Option<ServerMgmtSettings>,
+    /// How often `SetClientPresence` is repeated while a client holds the desktop; `None` is
+    /// 5 minutes ([`super::session::PRESENCE_REFRESH`]; tests shorten it).
+    pub presence_refresh: Option<Duration>,
 }
 
 impl StartOptions {
@@ -120,6 +123,7 @@ impl StartOptions {
             server_options: ServerOptions::default(),
             setup: None,
             server_mgmt: None,
+            presence_refresh: None,
         }
     }
 }
@@ -170,6 +174,7 @@ impl Gateway {
             server_options,
             setup: setup_settings,
             server_mgmt: server_mgmt_settings,
+            presence_refresh,
         } = opts;
 
         // State: the registry (hx-crypto's single-writer file) and the verifiers, side by side
@@ -250,6 +255,7 @@ impl Gateway {
                 takeover: config.takeover,
                 manage_idle: Duration::from_secs(config.manage_idle_s),
                 watch_interval: Duration::from_secs(5),
+                presence_refresh: presence_refresh.unwrap_or(super::session::PRESENCE_REFRESH),
             },
             link,
             privd.clone(),
