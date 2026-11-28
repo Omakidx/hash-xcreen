@@ -1,6 +1,7 @@
-//! The backup and restore commands (ipc.md section 6.14, W5b-1): `BackupRun`, `BackupCancel`,
+//! The backup and restore commands (ipc.md section 6.14): `BackupRun`, `BackupCancel`,
 //! `BackupStatus`, `ListBackups`, `VerifyBackup`, `PruneBackups`, `RestoreStart`, `RestoreStatus`
-//! and `DiscardRestore`, thin over the job runner of [`crate::privd::backup`].
+//! and `DiscardRestore` (W5b-1), and `SetClientPresence` (W5b-2), thin over the job runner of
+//! [`crate::privd::backup`].
 //!
 //! The functions are generic over the runner's host and env, so the daemon calls them with its
 //! own runner and the tests with a runner over fakes.
@@ -503,6 +504,25 @@ pub async fn discard_restore<H: BackupHost, E: BackupEnv>(
     }))
 }
 
+/// `SetClientPresence` (class A): gatewayd says whether a client holds the desktop's session.
+/// It can only make privd slow the desktop's uploads to the cap or lift it (never pause them or
+/// set another rate), and it expires on its own after 15 minutes. The answer is the cap now
+/// applied, bytes a second (0 = unlimited). An unknown desktop is `NOT_FOUND`. The runner audits
+/// the changes of the cap, once each.
+pub async fn set_client_presence<H: BackupHost, E: BackupEnv>(
+    runner: &JobRunner<H, E>,
+    _ctx: &mut Ctx,
+    r: pb::SetClientPresenceRequest,
+) -> Result<Reply, CmdError> {
+    known(runner, &r.desktop_id)?;
+    let cap = runner.set_client_presence(&r.desktop_id, r.active);
+    Ok(response::Result::SetClientPresence(
+        pb::SetClientPresenceResult {
+            upload_cap_bps: cap,
+        },
+    ))
+}
+
 // ----- reading -------------------------------------------------------------------------------
 
 /// `ListBackups` (class R): the backups privd recorded, newest first. The repository is never
@@ -671,9 +691,21 @@ pub async fn backup_status<H: BackupHost, E: BackupEnv>(
             .as_ref()
             .map_or(pb::BackoffReason::Unspecified, |b| backoff_pb(b.reason))
             as i32,
-        // Filled by W5b-2.
-        quota: None,
-        upload: None,
+        quota: runner.quota(desktop).map(|q| pb::DriveQuota {
+            limit: q.limit,
+            usage: q.usage,
+            usage_in_trash: q.usage_in_trash,
+            checked_unix: q.checked_unix,
+            estimate: q.estimate,
+        }),
+        upload: Some({
+            let u = runner.upload_status(desktop);
+            pb::UploadCap {
+                client_active: u.client_active,
+                bytes_per_s: u.cap_bps,
+                uplink_estimate_bps: u.uplink_estimate_bps,
+            }
+        }),
         restore_kept: runner
             .resume_point(desktop)
             .map(|o| o.is_some())

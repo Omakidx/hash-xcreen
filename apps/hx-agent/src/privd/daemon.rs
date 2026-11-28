@@ -883,6 +883,9 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
             Command::RestoreStart(r) => backup::restore_start(&self.backup, ctx, r).await,
             Command::RestoreStatus(r) => backup::restore_status(&self.backup, ctx, r).await,
             Command::DiscardRestore(r) => backup::discard_restore(&self.backup, ctx, r).await,
+            Command::SetClientPresence(r) => {
+                backup::set_client_presence(&self.backup, ctx, r).await
+            }
             // UpgradeIncus and the reserved Phase 2 commands never get here (`reserved`), but the
             // match stays total.
             _ => Err(CmdError::unimplemented("reserved command")),

@@ -109,13 +109,17 @@ pub fn rate_rule(cmd: &Command) -> Option<RateRule> {
         Command::VerifyBackup(_) => r(DAY, 4, true),
         Command::PruneBackups(_) => r(DAY, 6, true),
         Command::RestoreStart(_) | Command::DiscardRestore(_) => r(HOUR, 6, true),
+        // gatewayd refreshes it every 5 minutes: 120 an hour is 10 times that, per role and
+        // desktop (ipc.md 6.14).
+        Command::SetClientPresence(_) => r(HOUR, 120, true),
         _ => None,
     }
 }
 
 /// The default cap on mutating commands: 30 per minute across all of them, for `Gateway` (Admin is
 /// exempt from this cap only, ipc.md 8). Reads, the verifier commands (which have their own
-/// budgets) and `RecordEvent` are not counted.
+/// budgets), `RecordEvent` and `SetClientPresence` (gatewayd's own refresh, ipc.md 6.14) are not
+/// counted.
 pub const MUTATING_PER_MINUTE: usize = 30;
 
 /// Whether `cmd` counts towards [`MUTATING_PER_MINUTE`].
@@ -124,7 +128,10 @@ pub fn counts_as_mutating(cmd: &Command) -> bool {
     info.class != CommandClass::R
         && !matches!(
             cmd,
-            Command::PepperVerify(_) | Command::PepperEnrol(_) | Command::RecordEvent(_)
+            Command::PepperVerify(_)
+                | Command::PepperEnrol(_)
+                | Command::RecordEvent(_)
+                | Command::SetClientPresence(_)
         )
 }
 
@@ -157,6 +164,7 @@ pub fn desktop_of(cmd: &Command) -> Option<&str> {
         Command::RestoreStart(r) => &r.desktop_id,
         Command::RestoreStatus(r) => &r.desktop_id,
         Command::DiscardRestore(r) => &r.desktop_id,
+        Command::SetClientPresence(r) => &r.desktop_id,
         _ => return None,
     })
 }
