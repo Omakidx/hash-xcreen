@@ -542,6 +542,13 @@ message DiscardRestoreRequest {
   string desktop_id = 1;
 }
 
+// gatewayd tells privd whether a client holds the desktop's session (ipc.md section 6.14 and
+// 29). privd lets `active` expire 15 minutes after the last true.
+message SetClientPresenceRequest {
+  string desktop_id = 1;
+  bool active = 2;
+}
+
 // request_id is chosen by the caller: non-zero and unique on the connection. deadline_ms may
 // only shorten the command's maximum deadline; 0 means the maximum.
 message Request {
@@ -596,6 +603,7 @@ message Request {
     RestoreConfirmRequest restore_confirm = 70;
     GenerateRecoveryKeyRequest generate_recovery_key = 71;
     DiscardRestoreRequest discard_restore = 72;
+    SetClientPresenceRequest set_client_presence = 73;
   }
 }
 
@@ -1071,7 +1079,7 @@ message BackupRecovery {
   optional string reason = 4;
 }
 
-// Filled by W5b-2.
+// The last Drive quota privd read for the desktop's BACKUP check; absent until one ran.
 message DriveQuota {
   uint64 limit = 1;
   uint64 usage = 2;
@@ -1081,7 +1089,6 @@ message DriveQuota {
   uint64 estimate = 5;
 }
 
-// Filled by W5b-2.
 message UploadCap {
   bool client_active = 1;
   uint64 bytes_per_s = 2;
@@ -1174,6 +1181,11 @@ message DiscardRestoreResult {
   bool discarded = 1;
 }
 
+message SetClientPresenceResult {
+  // The cap privd now applies to the desktop's Drive session, bytes a second (0 = unlimited).
+  uint64 upload_cap_bps = 1;
+}
+
 message Response {
   uint64 request_id = 1;
   oneof result {
@@ -1221,6 +1233,7 @@ message Response {
     RestoreStartResult restore_start = 68;
     RestoreStatusResult restore_status = 69;
     DiscardRestoreResult discard_restore = 72;
+    SetClientPresenceResult set_client_presence = 73;
   }
 }
 

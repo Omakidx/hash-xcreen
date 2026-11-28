@@ -165,6 +165,10 @@ fn every_command() -> Vec<Command> {
         Command::RestoreConfirm(RestoreConfirmRequest {}),
         Command::GenerateRecoveryKey(GenerateRecoveryKeyRequest {}),
         Command::DiscardRestore(DiscardRestoreRequest { desktop_id: id() }),
+        Command::SetClientPresence(SetClientPresenceRequest {
+            desktop_id: id(),
+            active: true,
+        }),
     ]
 }
 
@@ -220,8 +224,8 @@ fn round_trip(frame: &pb::Frame, to: Side) -> pb::Frame {
 fn every_command_of_the_contract_exists_and_round_trips() {
     let all = every_command();
     let names: BTreeSet<_> = all.iter().map(|c| command_info(c).name).collect();
-    assert_eq!(all.len(), 47);
-    assert_eq!(names.len(), 47, "names are distinct");
+    assert_eq!(all.len(), 48);
+    assert_eq!(names.len(), 48, "names are distinct");
     for expect in [
         "GetHostInfo",
         "GetRecipientKey",
@@ -270,6 +274,7 @@ fn every_command_of_the_contract_exists_and_round_trips() {
         "RestoreConfirm",
         "GenerateRecoveryKey",
         "DiscardRestore",
+        "SetClientPresence",
     ] {
         assert!(names.contains(expect), "missing {expect}");
     }
@@ -677,6 +682,9 @@ fn every_result_variant_and_error_code_round_trips() {
             watch_ended_by_time: true,
         }),
         R::DiscardRestore(DiscardRestoreResult { discarded: true }),
+        R::SetClientPresence(SetClientPresenceResult {
+            upload_cap_bps: 524_288,
+        }),
     ];
     for code in 1..=10 {
         results.push(R::Error(Error {
@@ -688,7 +696,7 @@ fn every_result_variant_and_error_code_round_trips() {
             stage: Some(ProgressStage::Build as i32),
         }));
     }
-    assert_eq!(results.len(), 43 + 10);
+    assert_eq!(results.len(), 44 + 10);
     for (i, r) in results.into_iter().enumerate() {
         let f = Frame {
             frame: Some(frame::Frame::Response(Response {
@@ -1646,6 +1654,7 @@ fn the_backup_commands_have_the_classes_deadlines_and_bounds_of_section_6_14() {
         ("RestoreStart", A, 120_000),
         ("RestoreStatus", R, 660_000),
         ("DiscardRestore", A, 120_000),
+        ("SetClientPresence", A, 10_000),
     ] {
         let i = info(name);
         assert!(!i.reserved, "{name}");
@@ -1657,6 +1666,22 @@ fn the_backup_commands_have_the_classes_deadlines_and_bounds_of_section_6_14() {
     }
     // The watch fits inside its deadline.
     assert!(privd::MAX_WATCH_S * 1000 < info("BackupStatus").max_deadline_ms.unwrap());
+}
+
+#[test]
+fn set_client_presence_validates_the_desktop_id_and_takes_no_secret() {
+    use pb::*;
+    let presence = |d: &str, active: bool| {
+        Command::SetClientPresence(SetClientPresenceRequest {
+            desktop_id: d.into(),
+            active,
+        })
+    };
+    for bad in ["", "Main", "../x", "a-b"] {
+        assert!(!ok(presence(bad, true)), "{bad:?}");
+    }
+    assert!(ok(presence("main", true)));
+    assert!(ok(presence("main", false)));
 }
 
 #[test]
@@ -1799,6 +1824,7 @@ fn backup_request_bounds_are_enforced_before_privd_acts() {
                 | "RestoreStart"
                 | "RestoreStatus"
                 | "DiscardRestore"
+                | "SetClientPresence"
         ) {
             let req = pb::Request {
                 request_id: 1,

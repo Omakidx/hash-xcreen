@@ -237,6 +237,7 @@ fn desktop_id(cmd: &Command) -> Option<&str> {
         Command::RestoreStart(r) => &r.desktop_id,
         Command::RestoreStatus(r) => &r.desktop_id,
         Command::DiscardRestore(r) => &r.desktop_id,
+        Command::SetClientPresence(r) => &r.desktop_id,
         _ => return None,
     })
 }
