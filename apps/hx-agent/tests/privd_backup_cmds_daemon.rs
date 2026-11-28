@@ -557,3 +557,26 @@ async fn the_hosts_disk_use_is_none_when_incus_reports_nothing_or_zero() {
     set(serde_json::json!({"disk": {}}));
     assert_eq!(used().await, None);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_real_desktop_named_unknown_does_not_share_the_bucket_of_made_up_ids() {
+    let h = Harness::start(me());
+    ready(&h).await;
+    h.incus
+        .add_desktop("hx-unknown", "ubuntu-24.04-xfce-basic", "bob", true);
+    h.daemon.register_desktop("unknown").unwrap();
+    // Drain the shared bucket of made-up ids.
+    for i in 0..200 {
+        let e = err(&call(&h, Role::Gateway, presence_on(&format!("u{i}"), true)).await);
+        assert!(matches!(
+            e.code(),
+            ErrorCode::NotFound | ErrorCode::ResourceExhausted
+        ));
+    }
+    assert_eq!(
+        err(&call(&h, Role::Gateway, presence_on("zz", true)).await).code(),
+        ErrorCode::ResourceExhausted
+    );
+    // The real desktop has its own bucket.
+    ok(call(&h, Role::Gateway, presence_on("unknown", true)).await);
+}

@@ -833,7 +833,8 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
                 if self.read_state(|st| st.desktops.contains_key(id)) {
                     format!("{role_name}:{name}:{id}")
                 } else {
-                    format!("{role_name}:{name}:unknown")
+                    // `*` cannot be a desktop id.
+                    format!("{role_name}:{name}:*")
                 }
             } else {
                 format!("{role_name}:{name}")
