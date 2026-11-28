@@ -854,7 +854,8 @@ async fn forget_prune_names_only_backups_privd_recorded_and_the_record_follows()
         rig.drive.put(T::Snapshot, &[n; 32], b"snap");
     }
     let tight = Retention {
-        last: 0,
+        windows: 0,
+        window_secs: 43_200,
         daily: 0,
         weekly: 0,
         monthly: 0,
@@ -911,7 +912,8 @@ async fn a_snapshot_privd_did_not_record_cannot_be_removed_by_a_prune() {
         let _ = w.try_wait(req);
     });
     let tight = Retention {
-        last: 0,
+        windows: 0,
+        window_secs: 43_200,
         daily: 0,
         weekly: 0,
         monthly: 0,

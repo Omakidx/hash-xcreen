@@ -107,9 +107,12 @@ async fn a_worker_that_floods_pings_and_never_reads_fails_the_job_and_costs_no_m
         std::thread::sleep(Duration::from_secs(25));
     });
     let h = rig.runner.start(rig.backup_request()).await.unwrap();
-    rig.until("the flood to be written", || flooded.load(Ordering::SeqCst))
-        .await;
-    rig.advance_until_done(&h, 10_000, 2400).await;
+    // A million pings go through privd's loop; on a loaded host that takes minutes.
+    rig.until_for("the flood to be written", 300, || {
+        flooded.load(Ordering::SeqCst)
+    })
+    .await;
+    rig.advance_until_done_paced(&h, 5_000, 100, 2400).await;
     let out = rig.outcome(&h).await;
     assert_eq!(
         out.result.as_ref().unwrap_err(),
@@ -134,7 +137,7 @@ async fn a_drive_helper_that_floods_pings_and_never_reads_fails_the_job() {
     running(&rig, &h).await;
     rig.drive.cmd.send(DriveCmd::FloodPings(FLOOD)).unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    rig.advance_until_done(&h, 10_000, 2400).await;
+    rig.advance_until_done_paced(&h, 5_000, 100, 2400).await;
     let out = rig.outcome(&h).await;
     assert_eq!(
         out.result.as_ref().unwrap_err(),
@@ -217,7 +220,10 @@ async fn a_job_reserves_its_relay_slots_and_a_fifth_job_is_refused() {
     assert_eq!(rig.runner.relay_slots_free(), 0);
     let mut req = rig.backup_request();
     req.desktop_id = "d5".into();
-    assert_eq!(rig.runner.start(req).await.err().unwrap(), StartError::Busy);
+    assert_eq!(
+        rig.runner.start(req).await.err().unwrap(),
+        StartError::RelayBusy
+    );
     // The jobs that run are not starved by the refusal: cancel them all and the slots return.
     for h in &hs {
         h.cancel();
@@ -796,7 +802,8 @@ async fn a_job_that_does_not_fit_its_frame_is_refused_before_anything_exists_or_
         w.finish_ok(pb::JobResult::default());
     });
     let tight = Retention {
-        last: 0,
+        windows: 0,
+        window_secs: 43_200,
         daily: 0,
         weekly: 0,
         monthly: 0,
@@ -924,7 +931,7 @@ async fn the_guard_holds_with_normal_ping_traffic_and_small_clock_steps() {
     })
     .await;
     // 20 minutes in 10 s steps: pings go round every 15 s, nothing is silent, nothing is stale.
-    rig.advance(20 * 60_000, 10_000).await;
+    rig.advance_paced(20 * 60_000, 5_000, 60).await;
     assert_ne!(h.status().state, JobState::Finished);
     rig.drive
         .cmd
@@ -935,7 +942,7 @@ async fn the_guard_holds_with_normal_ping_traffic_and_small_clock_steps() {
         }))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    rig.advance(20 * 60_000, 10_000).await;
+    rig.advance_paced(20 * 60_000, 5_000, 60).await;
     assert_ne!(
         h.status().state,
         JobState::Finished,

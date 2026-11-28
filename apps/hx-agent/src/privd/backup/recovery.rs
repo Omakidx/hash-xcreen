@@ -54,6 +54,9 @@ pub struct RecoveryReport {
     pub drive_stopped: bool,
     /// Job records cleared.
     pub records_cleared: Vec<String>,
+    /// The jobs whose `job.json` was cleared: a job that a restart killed (desktop, record).
+    /// With whether recovery kept the job's restore target (wrote `resume.json` for it).
+    pub interrupted: Vec<(String, JobRecord, bool)>,
     /// What failed (privd's own texts).
     pub failures: Vec<String>,
     /// Whether every listing succeeded and every record could be read: only then is the host
@@ -327,8 +330,13 @@ impl<H: BackupHost, E: BackupEnv> Recovery<'_, H, E> {
                     self.fail_desktop(rep, id, format!("{id}: cannot write resume.json: {e}"));
                     return;
                 }
+                let did_keep =
+                    kept_target.is_some() && creator.is_some() && r.snapshot_id.is_some();
                 match remove_record(&jp) {
-                    Ok(()) => rep.records_cleared.push(id.to_string()),
+                    Ok(()) => {
+                        rep.records_cleared.push(id.to_string());
+                        rep.interrupted.push((id.to_string(), r.clone(), did_keep));
+                    }
                     Err(e) => {
                         self.fail_desktop(rep, id, format!("{id}: cannot remove job.json: {e}"));
                     }
@@ -482,6 +490,7 @@ impl<H: BackupHost, E: BackupEnv> Recovery<'_, H, E> {
             rep.targets_deleted.extend(inner.targets_deleted);
             rep.targets_kept.extend(inner.targets_kept);
             rep.records_cleared.extend(inner.records_cleared);
+            rep.interrupted.extend(inner.interrupted);
         }
         rep
     }

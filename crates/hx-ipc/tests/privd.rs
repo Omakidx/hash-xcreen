@@ -127,18 +127,44 @@ fn every_command() -> Vec<Command> {
             kind: SecretKind::DriveToken as i32,
             desktop_id: id(),
         }),
-        Command::BackupRun(BackupRunRequest {}),
-        Command::BackupCancel(BackupCancelRequest {}),
-        Command::BackupStatus(BackupStatusRequest {}),
-        Command::ListBackups(ListBackupsRequest {}),
+        Command::BackupRun(BackupRunRequest { desktop_id: id() }),
+        Command::BackupCancel(BackupCancelRequest {
+            desktop_id: id(),
+            job_id: vec![1; 16].into(),
+        }),
+        Command::BackupStatus(BackupStatusRequest {
+            desktop_id: id(),
+            job_id: Default::default(),
+            watch_s: 30,
+        }),
+        Command::ListBackups(ListBackupsRequest {
+            desktop_id: id(),
+            before_unix: 0,
+            limit: 64,
+        }),
         Command::SetBackupSchedule(SetBackupScheduleRequest {}),
         Command::SetBackupCredentials(SetBackupCredentialsRequest {}),
-        Command::VerifyBackup(VerifyBackupRequest {}),
-        Command::PruneBackups(PruneBackupsRequest {}),
-        Command::RestoreStart(RestoreStartRequest {}),
-        Command::RestoreStatus(RestoreStatusRequest {}),
+        Command::VerifyBackup(VerifyBackupRequest {
+            desktop_id: id(),
+            read_data_percent: 5,
+        }),
+        Command::PruneBackups(PruneBackupsRequest {
+            desktop_id: id(),
+            retention: RetentionPreset::Every12h as i32,
+        }),
+        Command::RestoreStart(RestoreStartRequest {
+            desktop_id: id(),
+            snapshot_id: vec![2; 32].into(),
+            drill: true,
+        }),
+        Command::RestoreStatus(RestoreStatusRequest {
+            desktop_id: id(),
+            job_id: Default::default(),
+            watch_s: 0,
+        }),
         Command::RestoreConfirm(RestoreConfirmRequest {}),
         Command::GenerateRecoveryKey(GenerateRecoveryKeyRequest {}),
+        Command::DiscardRestore(DiscardRestoreRequest { desktop_id: id() }),
     ]
 }
 
@@ -194,8 +220,8 @@ fn round_trip(frame: &pb::Frame, to: Side) -> pb::Frame {
 fn every_command_of_the_contract_exists_and_round_trips() {
     let all = every_command();
     let names: BTreeSet<_> = all.iter().map(|c| command_info(c).name).collect();
-    assert_eq!(all.len(), 46);
-    assert_eq!(names.len(), 46, "names are distinct");
+    assert_eq!(all.len(), 47);
+    assert_eq!(names.len(), 47, "names are distinct");
     for expect in [
         "GetHostInfo",
         "GetRecipientKey",
@@ -243,6 +269,7 @@ fn every_command_of_the_contract_exists_and_round_trips() {
         "RestoreStatus",
         "RestoreConfirm",
         "GenerateRecoveryKey",
+        "DiscardRestore",
     ] {
         assert!(names.contains(expect), "missing {expect}");
     }
@@ -304,11 +331,17 @@ fn command_classes_follow_section_5_1() {
         .map(|i| i.name)
         .collect();
     assert_eq!(
-        reserved.len(),
-        14,
-        "UpgradeIncus, BeginSecretUpload and the 12 Phase 2 commands"
+        reserved,
+        BTreeSet::from([
+            "UpgradeIncus",
+            "BeginSecretUpload",
+            "SetBackupSchedule",
+            "SetBackupCredentials",
+            "RestoreConfirm",
+            "GenerateRecoveryKey",
+        ]),
+        "five Phase 2 commands stay reserved after W5b-1, and UpgradeIncus"
     );
-    assert!(reserved.contains("UpgradeIncus") && reserved.contains("BeginSecretUpload"));
     assert_eq!(
         command_info(&every_command()[6]).max_deadline_ms,
         Some(45 * 60_000)
@@ -585,6 +618,65 @@ fn every_result_variant_and_error_code_round_trips() {
         R::BeginSecretUpload(BeginSecretUploadResult {
             upload_nonce: vec![2; 16].into(),
         }),
+        R::BackupRun(BackupRunResult {
+            job_id: vec![3; 16].into(),
+        }),
+        R::BackupCancel(BackupCancelResult {
+            cancelled: true,
+            job_id: vec![3; 16].into(),
+            kind: BackupJobKind::Restore as i32,
+        }),
+        R::BackupStatus(full_status()),
+        R::ListBackups(ListBackupsResult {
+            entries: vec![BackupEntry {
+                snapshot_id: vec![4; 32].into(),
+                time_unix: 1_800_000_000,
+                counters: Some(BackupCounters {
+                    files_new: 1,
+                    files_changed: 2,
+                    files_unmodified: 3,
+                    bytes_processed: 4,
+                    bytes_added: 5,
+                    warnings: 6,
+                }),
+                job_id: vec![5; 16].into(),
+            }],
+            total: 1,
+            more: false,
+        }),
+        R::VerifyBackup(VerifyBackupResult {
+            job_id: vec![6; 16].into(),
+        }),
+        R::PruneBackups(PruneBackupsResult {
+            job_id: vec![6; 16].into(),
+            forget_count: 3,
+            forget_remaining: 4,
+        }),
+        R::RestoreStart(RestoreStartResult {
+            job_id: vec![7; 16].into(),
+            resumed: true,
+            discarded_previous: false,
+        }),
+        R::RestoreStatus(RestoreStatusResult {
+            state: RestoreState::Kept as i32,
+            current: Some(job_of(BackupJobKind::Restore, false)),
+            last: Some(job_of(BackupJobKind::Restore, true)),
+            kept: Some(RestorePoint {
+                snapshot_id: vec![8; 32].into(),
+                job_id: vec![9; 16].into(),
+                completed: Some(true),
+                target: Some("hx-restore-0123456789abcdef0123456789abcdef".into()),
+            }),
+            confirm_available: false,
+            recovery: Some(BackupRecovery {
+                done: true,
+                desktop_blocked: false,
+                attempts: 1,
+                reason: None,
+            }),
+            watch_ended_by_time: true,
+        }),
+        R::DiscardRestore(DiscardRestoreResult { discarded: true }),
     ];
     for code in 1..=10 {
         results.push(R::Error(Error {
@@ -596,7 +688,7 @@ fn every_result_variant_and_error_code_round_trips() {
             stage: Some(ProgressStage::Build as i32),
         }));
     }
-    assert_eq!(results.len(), 34 + 10);
+    assert_eq!(results.len(), 43 + 10);
     for (i, r) in results.into_iter().enumerate() {
         let f = Frame {
             frame: Some(frame::Frame::Response(Response {
@@ -605,6 +697,80 @@ fn every_result_variant_and_error_code_round_trips() {
             })),
         };
         assert_eq!(round_trip(&f, Side::Client), f);
+    }
+}
+
+fn job_of(kind: pb::BackupJobKind, finished: bool) -> pb::BackupJob {
+    pb::BackupJob {
+        job_id: vec![1; 16].into(),
+        kind: kind as i32,
+        state: if finished {
+            pb::BackupJobState::Finished as i32
+        } else {
+            pb::BackupJobState::Running as i32
+        },
+        started_unix: 1_800_000_000,
+        progress: (!finished).then(|| pb::Progress {
+            stage: pb::ProgressStage::Backup as i32,
+            index: 4,
+            total: 6,
+            step: "Scanning and uploading".into(),
+            percent: 50,
+            ok: true,
+            bytes_done: 5,
+            bytes_total: 10,
+            transfer_bytes: 7,
+            ..Default::default()
+        }),
+        paused_until_ms: 0,
+        outcome: finished.then(|| pb::BackupOutcome {
+            ok: false,
+            failure: pb::BackupFailure::Repo as i32,
+            repo_class: pb::BackupErrorClass::AuthRevoked as i32,
+            worker_error: 0,
+            snapshot_id: Default::default(),
+            recorded: false,
+            counters: None,
+            transfer_bytes: 9,
+            target_kept: true,
+            finished_unix: 1_800_000_600,
+        }),
+    }
+}
+
+fn full_status() -> pb::BackupStatusResult {
+    pb::BackupStatusResult {
+        current: Some(job_of(pb::BackupJobKind::Backup, false)),
+        last: vec![
+            job_of(pb::BackupJobKind::Backup, true),
+            job_of(pb::BackupJobKind::Check, true),
+        ],
+        last_success_unix: 1_800_000_000,
+        backups_recorded: 4,
+        recovery: Some(pb::BackupRecovery {
+            done: false,
+            desktop_blocked: true,
+            attempts: 2,
+            reason: Some("cannot delete target".into()),
+        }),
+        backoff_until_unix: 1_800_003_600,
+        backoff_reason: pb::BackoffReason::DailyLimit as i32,
+        quota: Some(pb::DriveQuota {
+            limit: 15,
+            usage: 5,
+            usage_in_trash: 1,
+            checked_unix: 1_800_000_000,
+            estimate: 2,
+        }),
+        upload: Some(pb::UploadCap {
+            client_active: true,
+            bytes_per_s: 524_288,
+            uplink_estimate_bps: 1_000_000,
+        }),
+        restore_kept: true,
+        watch_ended_by_time: false,
+        last_verified_unix: 1_800_000_100,
+        last_verified_read_data_percent: 5,
     }
 }
 
@@ -1458,6 +1624,277 @@ fn no_command_can_run_without_a_deadline() {
             info.name
         );
     }
+}
+
+#[test]
+fn the_backup_commands_have_the_classes_deadlines_and_bounds_of_section_6_14() {
+    use CommandClass::{A, R};
+    let cmds = every_command();
+    let info = |name: &str| {
+        cmds.iter()
+            .map(command_info)
+            .find(|i| i.name == name)
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    for (name, class, deadline) in [
+        ("BackupRun", A, 60_000),
+        ("BackupCancel", A, 10_000),
+        ("BackupStatus", R, 660_000),
+        ("ListBackups", R, 10_000),
+        ("VerifyBackup", A, 60_000),
+        ("PruneBackups", A, 60_000),
+        ("RestoreStart", A, 120_000),
+        ("RestoreStatus", R, 660_000),
+        ("DiscardRestore", A, 120_000),
+    ] {
+        let i = info(name);
+        assert!(!i.reserved, "{name}");
+        assert_eq!(i.class, class, "{name}");
+        assert_eq!(i.max_deadline_ms, Some(deadline), "{name}");
+        // A request's deadline only shortens it.
+        assert_eq!(i.effective_deadline_ms(0), deadline);
+        assert_eq!(i.effective_deadline_ms(u32::MAX), deadline);
+    }
+    // The watch fits inside its deadline.
+    assert!(privd::MAX_WATCH_S * 1000 < info("BackupStatus").max_deadline_ms.unwrap());
+}
+
+#[test]
+fn backup_request_bounds_are_enforced_before_privd_acts() {
+    use pb::*;
+    let run = |d: &str| {
+        Command::BackupRun(BackupRunRequest {
+            desktop_id: d.into(),
+        })
+    };
+    for bad in ["", "Main", "../x", "a-b"] {
+        assert!(!ok(run(bad)), "{bad:?}");
+    }
+    assert!(ok(run("main")));
+    // job ids are 16 bytes or absent; snapshot ids are 32 bytes.
+    for (len, good) in [(0, true), (15, false), (16, true), (17, false), (32, false)] {
+        let job_id: bytes::Bytes = vec![1; len].into();
+        assert_eq!(
+            ok(Command::BackupCancel(BackupCancelRequest {
+                desktop_id: ID.into(),
+                job_id: job_id.clone()
+            })),
+            good,
+            "cancel {len}"
+        );
+        assert_eq!(
+            ok(Command::BackupStatus(BackupStatusRequest {
+                desktop_id: ID.into(),
+                job_id: job_id.clone(),
+                watch_s: 0
+            })),
+            good,
+            "status {len}"
+        );
+        assert_eq!(
+            ok(Command::RestoreStatus(RestoreStatusRequest {
+                desktop_id: ID.into(),
+                job_id,
+                watch_s: 0
+            })),
+            good,
+            "restore status {len}"
+        );
+    }
+    for (len, good) in [(0, false), (31, false), (32, true), (33, false)] {
+        assert_eq!(
+            ok(Command::RestoreStart(RestoreStartRequest {
+                desktop_id: ID.into(),
+                snapshot_id: vec![2; len].into(),
+                drill: false
+            })),
+            good,
+            "snapshot {len}"
+        );
+    }
+    // watch_s at most 600, limit at most 256 (0 is allowed: it means 64), percent at most 100.
+    for (w, good) in [
+        (0, true),
+        (1, true),
+        (600, true),
+        (601, false),
+        (u32::MAX, false),
+    ] {
+        assert_eq!(
+            ok(Command::BackupStatus(BackupStatusRequest {
+                desktop_id: ID.into(),
+                job_id: Default::default(),
+                watch_s: w
+            })),
+            good,
+            "watch {w}"
+        );
+        assert_eq!(
+            ok(Command::RestoreStatus(RestoreStatusRequest {
+                desktop_id: ID.into(),
+                job_id: Default::default(),
+                watch_s: w
+            })),
+            good,
+            "restore watch {w}"
+        );
+    }
+    for (l, good) in [
+        (0, true),
+        (1, true),
+        (256, true),
+        (257, false),
+        (u32::MAX, false),
+    ] {
+        assert_eq!(
+            ok(Command::ListBackups(ListBackupsRequest {
+                desktop_id: ID.into(),
+                before_unix: 5,
+                limit: l
+            })),
+            good,
+            "limit {l}"
+        );
+    }
+    for (p, good) in [(0, true), (100, true), (101, false), (u32::MAX, false)] {
+        assert_eq!(
+            ok(Command::VerifyBackup(VerifyBackupRequest {
+                desktop_id: ID.into(),
+                read_data_percent: p
+            })),
+            good,
+            "percent {p}"
+        );
+    }
+    // The retention preset must be a defined, non-zero value.
+    for (r, good) in [(0, false), (1, true), (2, true), (3, false), (-1, false)] {
+        assert_eq!(
+            ok(Command::PruneBackups(PruneBackupsRequest {
+                desktop_id: ID.into(),
+                retention: r
+            })),
+            good,
+            "retention {r}"
+        );
+    }
+    // No backup command takes a secret slot (section 7 rule 9).
+    let slot = pb::SecretSlot {
+        slot: 0,
+        kind: SecretKind::UserPassword as i32,
+        sealed: false,
+        length: 12,
+        upload_nonce: Default::default(),
+        signer_key_id: 0,
+    };
+    for c in every_command() {
+        let name = command_info(&c).name;
+        if matches!(
+            name,
+            "BackupRun"
+                | "BackupCancel"
+                | "BackupStatus"
+                | "ListBackups"
+                | "VerifyBackup"
+                | "PruneBackups"
+                | "RestoreStart"
+                | "RestoreStatus"
+                | "DiscardRestore"
+        ) {
+            let req = pb::Request {
+                request_id: 1,
+                deadline_ms: 0,
+                secret_slots: vec![slot.clone()],
+                command: Some(c),
+            };
+            assert!(privd::validate_request(&req).is_err(), "{name} with a slot");
+        }
+    }
+}
+
+#[test]
+fn backup_results_are_bounded_before_they_are_sent() {
+    use pb::response::Result as R;
+    use pb::*;
+    let send = |r: R| {
+        privd::validate_frame(
+            &Frame {
+                frame: Some(frame::Frame::Response(Response {
+                    request_id: 1,
+                    result: Some(r),
+                })),
+            },
+            Side::Client,
+        )
+        .is_ok()
+    };
+    assert!(send(R::BackupStatus(full_status())));
+    let mut s = full_status();
+    s.last = (0..9)
+        .map(|_| job_of(BackupJobKind::Backup, true))
+        .collect();
+    assert!(!send(R::BackupStatus(s)), "more than 8 last jobs");
+    let mut s = full_status();
+    s.recovery.as_mut().unwrap().reason = Some("x".repeat(257));
+    assert!(!send(R::BackupStatus(s)), "reason over 256 bytes");
+    let mut s = full_status();
+    s.last[0].job_id = vec![1; 15].into();
+    assert!(!send(R::BackupStatus(s)), "job id of 15 bytes");
+    let mut s = full_status();
+    s.last[0].outcome.as_mut().unwrap().snapshot_id = vec![1; 31].into();
+    assert!(!send(R::BackupStatus(s)), "snapshot id of 31 bytes");
+    let mut s = full_status();
+    s.backoff_reason = 99;
+    assert!(!send(R::BackupStatus(s)), "unknown back-off reason");
+    let entry = || BackupEntry {
+        snapshot_id: vec![4; 32].into(),
+        time_unix: 1,
+        counters: None,
+        job_id: vec![5; 16].into(),
+    };
+    assert!(send(R::ListBackups(ListBackupsResult {
+        entries: (0..256).map(|_| entry()).collect(),
+        total: 300,
+        more: true,
+    })));
+    assert!(!send(R::ListBackups(ListBackupsResult {
+        entries: (0..257).map(|_| entry()).collect(),
+        total: 300,
+        more: true,
+    })));
+    assert!(!send(R::BackupRun(BackupRunResult {
+        job_id: vec![1; 8].into()
+    })));
+    // The largest answers stay inside the 65 536-byte frame.
+    let big = Frame {
+        frame: Some(frame::Frame::Response(Response {
+            request_id: u64::MAX,
+            result: Some(R::ListBackups(ListBackupsResult {
+                entries: (0..256)
+                    .map(|_| BackupEntry {
+                        snapshot_id: vec![0xff; 32].into(),
+                        time_unix: u64::MAX,
+                        counters: Some(BackupCounters {
+                            files_new: u64::MAX,
+                            files_changed: u64::MAX,
+                            files_unmodified: u64::MAX,
+                            bytes_processed: u64::MAX,
+                            bytes_added: u64::MAX,
+                            warnings: u64::MAX,
+                        }),
+                        job_id: vec![0xff; 16].into(),
+                    })
+                    .collect(),
+                total: u32::MAX,
+                more: true,
+            })),
+        })),
+    };
+    assert!(privd::encode_message(&big, Side::Client).is_ok());
+    // The new error details are known values; unknown ones are not.
+    for d in 15..=20 {
+        assert!(ErrorDetail::try_from(d).is_ok(), "{d}");
+    }
+    assert!(ErrorDetail::try_from(21).is_err());
 }
 
 #[test]

@@ -110,6 +110,8 @@ fn attention_text(a: pb::ServerAttention) -> Option<&'static str> {
         A::HostDockerForwarding => {
             "Docker on the host forwards traffic around the desktop's firewall."
         }
+        A::DriveReconnect => "Action needed: reconnect Google Drive.",
+        A::BackupTakenOver => "This backup is now used by another server.",
     })
 }
 
@@ -175,6 +177,12 @@ pub fn overview_view(o: &pb::ServerOverview, protocol: Option<(u32, u32)>) -> Ov
             .filter_map(attention_text)
             .map(str::to_owned),
     );
+    // The server's host list also holds the flags of its desktops, so a per-desktop value (such
+    // as `BACKUP_TAKEN_OVER`) can arrive twice: say each sentence once.
+    {
+        let mut seen = std::collections::HashSet::new();
+        attention.retain(|s| seen.insert(s.clone()));
+    }
     let (host_os, host_cpus, host_mem_gb, host_disk_gb) = match &o.host {
         Some(h) => {
             let reserve = 1536u64.max(h.memory_total_mib / 4);
@@ -384,6 +392,43 @@ mod tests {
             status: s as i32,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_two_backup_attention_values_have_sentences_and_unknown_values_are_dropped() {
+        assert_eq!(
+            attention_text(pb::ServerAttention::DriveReconnect),
+            Some("Action needed: reconnect Google Drive.")
+        );
+        assert_eq!(
+            attention_text(pb::ServerAttention::BackupTakenOver),
+            Some("This backup is now used by another server.")
+        );
+        // A value a later server may add is not a known variant: the accessor skips it.
+        let o = pb::ServerOverview {
+            host_attention: vec![
+                pb::ServerAttention::PinLocked as i32,
+                99,
+                pb::ServerAttention::DriveReconnect as i32,
+            ],
+            ..Default::default()
+        };
+        let text: Vec<_> = o.host_attention().filter_map(attention_text).collect();
+        assert_eq!(text.len(), 2);
+        // The server's host list repeats the flags of its desktop: each sentence shows once.
+        let both = pb::ServerOverview {
+            host_attention: vec![pb::ServerAttention::BackupTakenOver as i32],
+            desktop: Some(pb::ServerDesktop {
+                needs_attention: vec![pb::ServerAttention::BackupTakenOver as i32],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let v = overview_view(&both, None);
+        assert_eq!(
+            v.attention,
+            vec!["This backup is now used by another server.".to_string()]
+        );
     }
 
     #[test]

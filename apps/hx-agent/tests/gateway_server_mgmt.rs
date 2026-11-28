@@ -149,6 +149,35 @@ async fn the_overview_reports_the_server_the_desktop_and_the_host() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_overview_forwards_the_backup_attention_values_eight_and_nine() {
+    use hx_agent::privd::state::Flag;
+    let (e, phone, _) = env().await;
+    let mut a = mgmt(&e, &phone, PIN).await;
+    // Drive must be reconnected (host-wide) and another server uses this desktop's backup.
+    e.h.daemon.set_flag(None, Flag::DriveReconnect, true);
+    e.h.daemon
+        .set_flag(Some("main"), Flag::BackupTakenOver, true);
+    let o = within(a.overview()).await.unwrap();
+    let host: Vec<i32> = o.host_attention.clone();
+    assert!(
+        host.contains(&(pb::ServerAttention::DriveReconnect as i32)),
+        "{host:?}"
+    );
+    let desk = o.desktop.expect("a desktop").needs_attention;
+    assert!(
+        desk.contains(&(pb::ServerAttention::BackupTakenOver as i32)),
+        "{desk:?}"
+    );
+    // Cleared flags are gone from the next overview.
+    e.h.daemon.set_flag(None, Flag::DriveReconnect, false);
+    e.h.daemon
+        .set_flag(Some("main"), Flag::BackupTakenOver, false);
+    let o = within(a.overview()).await.unwrap();
+    assert!(o.host_attention.is_empty());
+    assert!(o.desktop.unwrap().needs_attention.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_overview_carries_live_usage_of_a_running_desktop_and_omits_what_is_unknown() {
     let (e, phone, _) = env().await;
     let started = e.h.clock.unix_secs() - 3600;

@@ -11,7 +11,8 @@
 //!
 //! | Module | Role |
 //! |---|---|
-//! | [`runner`] | admission, the job task, and the internal API W5b wires to the commands of section 6.14 |
+//! | [`runner`] | admission, the job task, and the internal API that the commands of section 6.14 use (`cmd::backup`) |
+//! | [`history`] | `history.json`: the last finished job of each kind and the last successful check |
 //! | [`relay`] | the job loop: policy, hash check, request ids, guard timers, cancel, deadlines |
 //! | [`worker_link`], [`drive_link`] | connect and handshake of each link (`Hello`, `Job`, secrets; `Hello`, `OpenRepo`) |
 //! | [`link_io`] | a reader and a writer thread per link, the relay budget, the async `Link` |
@@ -22,19 +23,23 @@
 //! | [`progress`] | privd's phase table, step texts and the 10 per second throttle |
 //! | [`spec`], [`creds`], [`clock`] | job specs, the backup key reader, the monotonic clock |
 //!
-//! # Internal API (what W5b wires up)
+//! # Internal API (what the commands of section 6.14 use)
 //!
 //! * [`runner::JobRunner::start`]: admission, then the job runs in the background; returns a
 //!   [`runner::JobHandle`].
 //! * [`runner::JobHandle`]: `job_id`, a `watch` of [`JobStatus`] (state, the latest
 //!   [`progress::JobProgress`], the outcome), `cancel`, and `finished` (waits for the outcome).
-//! * [`runner::JobRunner::status`], [`runner::JobRunner::cancel`]: by desktop id.
+//! * [`runner::JobRunner::status`], [`runner::JobRunner::current`], [`runner::JobRunner::watch`],
+//!   [`runner::JobRunner::cancel`], [`runner::JobRunner::cancel_job`]: by desktop id.
+//! * [`runner::JobRunner::history`], [`runner::JobRunner::backoff`],
+//!   [`runner::JobRunner::resume_point`], [`runner::JobRunner::discard_resume`]: the records.
 //! * [`runner::JobRunner::recover`]: crash recovery (the server starts it at start).
 //! * [`runner::JobRunner::teardown_cleanup`]: for `DestroyDesktop` and `Uninstall`.
 //! * [`runner::JobRunner::completed`]: the completed-backups record of a desktop.
 //!
-//! Nothing here is reachable from the client commands yet: every command of section 6.14 still
-//! answers `UNIMPLEMENTED`.
+//! The commands of section 6.14 that start jobs are detached: nothing a request does (cancel,
+//! deadline, a closed connection) cancels a job, and the runner is given no progress sink by them;
+//! a job's progress reaches callers through the watch of `BackupStatus`.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -53,6 +58,7 @@ pub mod completed;
 pub mod creds;
 pub mod drive_link;
 pub mod env;
+pub mod history;
 pub mod host;
 pub mod link_io;
 pub mod progress;
@@ -300,6 +306,15 @@ pub struct JobOutcome {
     /// The phases of privd's progress table that the job entered, in order. Unlike the progress
     /// frames (at most 10 a second, the last one may be held when the job ends) it is complete.
     pub phases: Vec<u32>,
+    /// When the outcome was set, Unix seconds (privd's wall clock).
+    pub finished_unix: u64,
+    /// Whether privd added the backup of a successful `BACKUP` to `completed.json`.
+    pub recorded: bool,
+    /// The snapshot a `RESTORE` restored.
+    pub restore_snapshot: Option<[u8; 32]>,
+    /// A `RESTORE` left its target kept, whatever the result (a resumable restore keeps it on
+    /// failure and on cancel too).
+    pub target_kept: bool,
 }
 
 /// Where a job is.
@@ -326,6 +341,8 @@ pub struct JobStatus {
     pub kind: JobKind,
     /// The desktop.
     pub desktop_id: String,
+    /// When the job was admitted, Unix seconds (privd's wall clock).
+    pub started_unix: u64,
     /// Where the job is.
     pub state: JobState,
     /// The latest progress frame privd emitted.
@@ -355,6 +372,9 @@ pub enum AlertKind {
     /// A write did not hash to its id (privd's own check), or the engine refused a prune because
     /// the repository failed its integrity check. Not retried in a loop.
     Integrity,
+    /// A `CHECK` failed (not one that was cancelled): the repository may be damaged. Not retried
+    /// in a loop and no back-off, a check only reads (ipc.md section 31).
+    CheckFailed,
 }
 
 /// A boxed future, so that [`BackupEnv`] needs no generic methods.

@@ -242,7 +242,7 @@ async fn desktop_commands_and_remote_errors_map_cleanly() {
     // usable.
     let err = c
         .call(
-            hx_ipc::privd::pb::request::Command::BackupRun(pb::BackupRunRequest {}),
+            hx_ipc::privd::pb::request::Command::RestoreConfirm(pb::RestoreConfirmRequest {}),
             &[],
             None,
         )

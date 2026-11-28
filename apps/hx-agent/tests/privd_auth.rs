@@ -287,10 +287,83 @@ fn matrix() -> Vec<(&'static str, pb::Request, [E; 3])> {
         &[],
         a,
     );
-    add("BackupRun", Command::BackupRun(Default::default()), &[], a);
+    // The Phase 2 commands of ipc.md 6.14 (W5b-1): class A or R, the same for both roles.
+    add(
+        "BackupRun",
+        Command::BackupRun(pb::BackupRunRequest { desktop_id: id() }),
+        &[],
+        a,
+    );
+    add(
+        "BackupCancel",
+        Command::BackupCancel(pb::BackupCancelRequest {
+            desktop_id: id(),
+            job_id: Default::default(),
+        }),
+        &[],
+        a,
+    );
+    add(
+        "VerifyBackup",
+        Command::VerifyBackup(pb::VerifyBackupRequest {
+            desktop_id: id(),
+            read_data_percent: 5,
+        }),
+        &[],
+        a,
+    );
+    add(
+        "PruneBackups",
+        Command::PruneBackups(pb::PruneBackupsRequest {
+            desktop_id: id(),
+            retention: pb::RetentionPreset::Every12h as i32,
+        }),
+        &[],
+        a,
+    );
+    add(
+        "RestoreStart",
+        Command::RestoreStart(pb::RestoreStartRequest {
+            desktop_id: id(),
+            snapshot_id: vec![1; 32].into(),
+            drill: false,
+        }),
+        &[],
+        a,
+    );
+    add(
+        "DiscardRestore",
+        Command::DiscardRestore(pb::DiscardRestoreRequest { desktop_id: id() }),
+        &[],
+        a,
+    );
     add(
         "BackupStatus",
-        Command::BackupStatus(Default::default()),
+        Command::BackupStatus(pb::BackupStatusRequest {
+            desktop_id: id(),
+            job_id: Default::default(),
+            watch_s: 0,
+        }),
+        &[],
+        [Fine; 3],
+    );
+    add(
+        "ListBackups",
+        Command::ListBackups(pb::ListBackupsRequest {
+            desktop_id: id(),
+            before_unix: 0,
+            limit: 0,
+        }),
+        &[],
+        [Fine; 3],
+    );
+    add(
+        "RestoreStatus",
+        Command::RestoreStatus(pb::RestoreStatusRequest {
+            desktop_id: id(),
+            job_id: Default::default(),
+            watch_s: 0,
+        }),
         &[],
         [Fine; 3],
     );
@@ -414,6 +487,15 @@ fn the_matrix_covers_every_command_of_the_contract() {
         "PepperEnrol",
         "RecordEvent",
         "BeginSecretUpload",
+        "BackupRun",
+        "BackupCancel",
+        "BackupStatus",
+        "ListBackups",
+        "VerifyBackup",
+        "PruneBackups",
+        "RestoreStart",
+        "RestoreStatus",
+        "DiscardRestore",
     ] {
         assert!(covered.contains(needed), "{needed} is not in the matrix");
     }

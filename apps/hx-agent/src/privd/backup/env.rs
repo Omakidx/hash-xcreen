@@ -87,6 +87,7 @@ impl<T: Transport + Clone + 'static> BackupEnv for DaemonEnv<T> {
     fn alert(&self, alert: &Alert) {
         let what = match alert.kind {
             AlertKind::Integrity => "integrity",
+            AlertKind::CheckFailed => "check_failed",
         };
         // The hook of 2B (ntfy, webhooks) replaces this line; until then the owner finds it in
         // the audit log and the journal.
@@ -122,8 +123,7 @@ impl<T: Transport + Clone + 'static> BackupEnv for DaemonEnv<T> {
 pub type DaemonRunner<T> = JobRunner<IncusHost<T>, DaemonEnv<T>>;
 
 impl<T: Transport + Clone + 'static> Daemon<T> {
-    /// The backup job runner (the internal API that the commands of ipc.md section 6.14 will
-    /// use; today they all answer `UNIMPLEMENTED`).
+    /// The backup job runner (the internal API that the commands of ipc.md section 6.14 use).
     pub fn backups(&self) -> &DaemonRunner<T> {
         &self.backup
     }
@@ -155,7 +155,16 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
     /// (ipc.md section 35): the active job is cancelled and awaited, then the helpers, restore
     /// targets, sockets and records of `desktops` are removed.
     pub async fn backup_teardown(&self, desktops: &[String], all: bool) {
-        let rep = self.backup.teardown_cleanup(desktops, all).await;
+        self.backup_teardown_with(desktops, all, true).await;
+    }
+
+    /// [`Daemon::backup_teardown`] that leaves the desktops' history alone when
+    /// `remove_history` is false (an uninstall that keeps the desktops).
+    pub async fn backup_teardown_with(&self, desktops: &[String], all: bool, remove_history: bool) {
+        let rep = self
+            .backup
+            .teardown_cleanup_with(desktops, all, remove_history)
+            .await;
         if !rep.complete {
             log::error("the backup cleanup before the teardown was incomplete");
         }

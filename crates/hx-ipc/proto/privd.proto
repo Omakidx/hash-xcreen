@@ -62,6 +62,21 @@ enum ErrorDetail {
   // used: no image key, the list is not verified, no matching or a stale image, or a file that
   // fails verification (docs/ipc.md 6.5).
   ERROR_DETAIL_IMAGE = 14;
+  // Phase 2 backup commands (docs/ipc.md 6.14, additive).
+  // A job already holds the desktop's slot (or the relay budget is used); the message names the
+  // running kind.
+  ERROR_DETAIL_JOB_RUNNING = 15;
+  // Crash recovery has not finished, host-wide or for this desktop; retry later.
+  ERROR_DETAIL_BACKUP_RECOVERING = 16;
+  // A back-off refuses writing jobs; retry_after_ms says how long.
+  ERROR_DETAIL_BACKUP_BACKOFF = 17;
+  // The host's backup key credential is missing or not usable: backups were never set up.
+  ERROR_DETAIL_BACKUP_NOT_CONFIGURED = 18;
+  // A restore target is kept and the request cannot resume it (a drill, or a restore that is
+  // not resumable).
+  ERROR_DETAIL_RESTORE_PENDING = 19;
+  // A backup record cannot be read or written.
+  ERROR_DETAIL_BACKUP_RECORD = 20;
 }
 
 message Error {
@@ -452,20 +467,80 @@ message BeginSecretUploadRequest {
   string desktop_id = 2;
 }
 
-// Phase 2 reserved commands (section 6.14). Named now so that adding fields later is not a
-// breaking change; every one answers UNIMPLEMENTED in Phase 1.
-message BackupRunRequest {}
-message BackupCancelRequest {}
-message BackupStatusRequest {}
-message ListBackupsRequest {}
+// Phase 2 commands that stay reserved (section 6.14): named now so that adding fields later is
+// not a breaking change; each answers UNIMPLEMENTED until its code lands.
 message SetBackupScheduleRequest {}
 message SetBackupCredentialsRequest {}
-message VerifyBackupRequest {}
-message PruneBackupsRequest {}
-message RestoreStartRequest {}
-message RestoreStatusRequest {}
 message RestoreConfirmRequest {}
 message GenerateRecoveryKeyRequest {}
+
+// ----- Phase 2 backup and restore commands (section 6.14, W5b-1) -----
+// No request takes a path, a snapshot name, a repository location or a secret. job_id is the 16
+// raw bytes of the job (the Hello.job_id of the repository link); snapshot_id is 32 bytes.
+
+message BackupRunRequest {
+  string desktop_id = 1;
+}
+
+message BackupCancelRequest {
+  string desktop_id = 1;
+  // 16 bytes, optional: empty means whatever job is active.
+  bytes job_id = 2;
+}
+
+message BackupStatusRequest {
+  string desktop_id = 1;
+  // 16 bytes, optional filter: must name the current job or one of `last`.
+  bytes job_id = 2;
+  // 0 answers at once; 1 to 600 watches the running job (Progress frames, then the answer).
+  uint32 watch_s = 3;
+}
+
+message ListBackupsRequest {
+  string desktop_id = 1;
+  // 0 = from the newest; else only backups recorded before this Unix time.
+  uint64 before_unix = 2;
+  // 0 means 64; at most 256.
+  uint32 limit = 3;
+}
+
+message VerifyBackupRequest {
+  string desktop_id = 1;
+  // 0 (metadata only) to 100.
+  uint32 read_data_percent = 2;
+}
+
+enum RetentionPreset {
+  RETENTION_PRESET_UNSPECIFIED = 0;
+  // Latest 14 + 4 weekly + 6 monthly.
+  RETENTION_PRESET_EVERY_12H = 1;
+  // 7 daily + 4 weekly + 6 monthly.
+  RETENTION_PRESET_EVERY_24H = 2;
+}
+
+message PruneBackupsRequest {
+  string desktop_id = 1;
+  // UNSPECIFIED is INVALID_ARGUMENT.
+  RetentionPreset retention = 2;
+}
+
+message RestoreStartRequest {
+  string desktop_id = 1;
+  // 32 bytes; must be a backup privd recorded (else NOT_FOUND).
+  bytes snapshot_id = 2;
+  // A drill: the target is deleted afterwards. False: the target is kept and can be resumed.
+  bool drill = 3;
+}
+
+message RestoreStatusRequest {
+  string desktop_id = 1;
+  bytes job_id = 2;
+  uint32 watch_s = 3;
+}
+
+message DiscardRestoreRequest {
+  string desktop_id = 1;
+}
 
 // request_id is chosen by the caller: non-zero and unique on the connection. deadline_ms may
 // only shorten the command's maximum deadline; 0 means the maximum.
@@ -520,6 +595,7 @@ message Request {
     RestoreStatusRequest restore_status = 69;
     RestoreConfirmRequest restore_confirm = 70;
     GenerateRecoveryKeyRequest generate_recovery_key = 71;
+    DiscardRestoreRequest discard_restore = 72;
   }
 }
 
@@ -847,6 +923,257 @@ message BeginSecretUploadResult {
   bytes upload_nonce = 1;
 }
 
+// ----- Phase 2 results (section 6.14). These mirror hx.repo.v1 values so that this file stays
+// self-contained; the numbers are the same. -----
+
+enum BackupJobKind {
+  BACKUP_JOB_KIND_UNSPECIFIED = 0;
+  BACKUP_JOB_KIND_INIT = 1;
+  BACKUP_JOB_KIND_BACKUP = 2;
+  BACKUP_JOB_KIND_SNAPSHOTS = 3;
+  BACKUP_JOB_KIND_RESTORE_PLAN = 4;
+  BACKUP_JOB_KIND_RESTORE = 5;
+  BACKUP_JOB_KIND_FORGET_PRUNE = 6;
+  BACKUP_JOB_KIND_CHECK = 7;
+  BACKUP_JOB_KIND_KEYS = 8;
+}
+
+enum BackupJobState {
+  BACKUP_JOB_STATE_UNSPECIFIED = 0;
+  BACKUP_JOB_STATE_STARTING = 1;
+  BACKUP_JOB_STATE_RUNNING = 2;
+  BACKUP_JOB_STATE_CANCELLING = 3;
+  BACKUP_JOB_STATE_CLEANING_UP = 4;
+  BACKUP_JOB_STATE_FINISHED = 5;
+}
+
+// Why a job failed (section 26); no text.
+enum BackupFailure {
+  BACKUP_FAILURE_UNSPECIFIED = 0;
+  BACKUP_FAILURE_PRECONDITION = 1;
+  BACKUP_FAILURE_SNAPSHOT_FAILED = 2;
+  BACKUP_FAILURE_HELPER_FAILED = 3;
+  BACKUP_FAILURE_WORKER_PROTOCOL = 4;
+  BACKUP_FAILURE_DRIVE_PROTOCOL = 5;
+  BACKUP_FAILURE_WORKER_FAILED = 6;
+  BACKUP_FAILURE_REPO = 7;
+  BACKUP_FAILURE_CANCELLED = 8;
+  BACKUP_FAILURE_DEADLINE = 9;
+  BACKUP_FAILURE_SILENT = 10;
+  BACKUP_FAILURE_GUARD = 11;
+  BACKUP_FAILURE_POLICY_DENIED = 12;
+  BACKUP_FAILURE_INTEGRITY = 13;
+  BACKUP_FAILURE_TOO_LARGE = 14;
+  BACKUP_FAILURE_UNAVAILABLE = 15;
+  BACKUP_FAILURE_INTERNAL = 16;
+  // The Drive quota check refused the run (W5b-2).
+  BACKUP_FAILURE_QUOTA_SHORT = 17;
+}
+
+// hx.repo.v1.ErrorClass.
+enum BackupErrorClass {
+  BACKUP_ERROR_CLASS_UNSPECIFIED = 0;
+  BACKUP_ERROR_CLASS_NOT_FOUND = 1;
+  BACKUP_ERROR_CLASS_TRANSIENT = 2;
+  BACKUP_ERROR_CLASS_RATE_LIMITED = 3;
+  BACKUP_ERROR_CLASS_DAILY_LIMIT = 4;
+  BACKUP_ERROR_CLASS_QUOTA_EXCEEDED = 5;
+  BACKUP_ERROR_CLASS_AUTH_REVOKED = 6;
+  BACKUP_ERROR_CLASS_PERMISSION = 7;
+  BACKUP_ERROR_CLASS_LEASE_HELD = 8;
+  BACKUP_ERROR_CLASS_POLICY_DENIED = 9;
+  BACKUP_ERROR_CLASS_INTEGRITY = 10;
+  BACKUP_ERROR_CLASS_TOO_LARGE = 11;
+  BACKUP_ERROR_CLASS_UNAVAILABLE = 12;
+  BACKUP_ERROR_CLASS_CANCELLED = 13;
+  BACKUP_ERROR_CLASS_INTERNAL = 14;
+}
+
+// hx.repo.v1.WorkerError.
+enum BackupWorkerError {
+  BACKUP_WORKER_ERROR_UNSPECIFIED = 0;
+  BACKUP_WORKER_ERROR_ENGINE = 1;
+  BACKUP_WORKER_ERROR_SOURCE_UNREADABLE = 2;
+  BACKUP_WORKER_ERROR_WRONG_PASSWORD = 3;
+  BACKUP_WORKER_ERROR_NO_REPOSITORY = 4;
+  BACKUP_WORKER_ERROR_REPOSITORY_EXISTS = 5;
+  BACKUP_WORKER_ERROR_SNAPSHOT_NOT_FOUND = 6;
+  BACKUP_WORKER_ERROR_TARGET_UNWRITABLE = 7;
+  BACKUP_WORKER_ERROR_CANCELLED = 8;
+  BACKUP_WORKER_ERROR_REPO = 9;
+  BACKUP_WORKER_ERROR_INTEGRITY = 10;
+}
+
+// Why writing jobs are refused for a while (section 31).
+enum BackoffReason {
+  BACKOFF_REASON_UNSPECIFIED = 0;
+  BACKOFF_REASON_DAILY_LIMIT = 1;
+  BACKOFF_REASON_POLICY_DENIED = 2;
+  BACKOFF_REASON_INTEGRITY = 3;
+  BACKOFF_REASON_TOO_LARGE = 4;
+  BACKOFF_REASON_TAKEOVER = 5;
+}
+
+enum RestoreState {
+  RESTORE_STATE_UNSPECIFIED = 0;
+  RESTORE_STATE_NONE = 1;
+  RESTORE_STATE_RUNNING = 2;
+  RESTORE_STATE_KEPT = 3;
+}
+
+message BackupCounters {
+  uint64 files_new = 1;
+  uint64 files_changed = 2;
+  uint64 files_unmodified = 3;
+  uint64 bytes_processed = 4;
+  uint64 bytes_added = 5;
+  // entries_unreadable of the job.
+  uint64 warnings = 6;
+}
+
+message BackupOutcome {
+  bool ok = 1;
+  BackupFailure failure = 2;
+  // Set when failure is REPO.
+  BackupErrorClass repo_class = 3;
+  // Set when failure is WORKER_FAILED.
+  BackupWorkerError worker_error = 4;
+  // 32 bytes: the snapshot a successful BACKUP made (a RESTORE: the one it restored).
+  bytes snapshot_id = 5;
+  // Whether privd added the backup to its record.
+  bool recorded = 6;
+  BackupCounters counters = 7;
+  uint64 transfer_bytes = 8;
+  // A RESTORE left its target kept.
+  bool target_kept = 9;
+  uint64 finished_unix = 10;
+}
+
+message BackupJob {
+  // 16 bytes.
+  bytes job_id = 1;
+  BackupJobKind kind = 2;
+  BackupJobState state = 3;
+  uint64 started_unix = 4;
+  // The latest section 33 frame of a running job (request_id 0).
+  Progress progress = 5;
+  // While the Drive daily-limit gate pauses: when it probes again, Unix ms.
+  uint64 paused_until_ms = 6;
+  // Set for a finished job.
+  BackupOutcome outcome = 7;
+}
+
+message BackupRecovery {
+  bool done = 1;
+  bool desktop_blocked = 2;
+  uint32 attempts = 3;
+  // Admin only, at most 256 bytes, sanitized: recovery reasons embed Incus text.
+  optional string reason = 4;
+}
+
+// Filled by W5b-2.
+message DriveQuota {
+  uint64 limit = 1;
+  uint64 usage = 2;
+  uint64 usage_in_trash = 3;
+  uint64 checked_unix = 4;
+  // The estimate the quota check used.
+  uint64 estimate = 5;
+}
+
+// Filled by W5b-2.
+message UploadCap {
+  bool client_active = 1;
+  uint64 bytes_per_s = 2;
+  uint64 uplink_estimate_bps = 3;
+}
+
+message BackupEntry {
+  bytes snapshot_id = 1;
+  uint64 time_unix = 2;
+  BackupCounters counters = 3;
+  bytes job_id = 4;
+}
+
+message RestorePoint {
+  bytes snapshot_id = 1;
+  // The job that created the target.
+  bytes job_id = 2;
+  // Whether the last finished restore of this snapshot succeeded; absent when unknown.
+  optional bool completed = 3;
+  // Admin only: the target instance name.
+  optional string target = 4;
+}
+
+message BackupRunResult {
+  bytes job_id = 1;
+}
+
+message BackupCancelResult {
+  bool cancelled = 1;
+  bytes job_id = 2;
+  BackupJobKind kind = 3;
+}
+
+message BackupStatusResult {
+  BackupJob current = 1;
+  // At most 8: the last finished job of each kind, newest first.
+  repeated BackupJob last = 2;
+  uint64 last_success_unix = 3;
+  uint32 backups_recorded = 4;
+  BackupRecovery recovery = 5;
+  uint64 backoff_until_unix = 6;
+  BackoffReason backoff_reason = 7;
+  DriveQuota quota = 8;
+  UploadCap upload = 9;
+  bool restore_kept = 10;
+  bool watch_ended_by_time = 11;
+  uint64 last_verified_unix = 12;
+  uint32 last_verified_read_data_percent = 13;
+}
+
+message ListBackupsResult {
+  // At most 256, newest first.
+  repeated BackupEntry entries = 1;
+  uint32 total = 2;
+  bool more = 3;
+}
+
+message VerifyBackupResult {
+  bytes job_id = 1;
+}
+
+message PruneBackupsResult {
+  bytes job_id = 1;
+  uint32 forget_count = 2;
+  uint32 forget_remaining = 3;
+}
+
+message RestoreStartResult {
+  bytes job_id = 1;
+  // A kept target for the same snapshot is being resumed.
+  bool resumed = 2;
+  // A kept target for another snapshot was deleted.
+  bool discarded_previous = 3;
+}
+
+message RestoreStatusResult {
+  RestoreState state = 1;
+  // Only when the active job is a RESTORE.
+  BackupJob current = 2;
+  // The last finished RESTORE.
+  BackupJob last = 3;
+  RestorePoint kept = 4;
+  // False until 2C.
+  bool confirm_available = 5;
+  BackupRecovery recovery = 6;
+  bool watch_ended_by_time = 7;
+}
+
+message DiscardRestoreResult {
+  bool discarded = 1;
+}
+
 message Response {
   uint64 request_id = 1;
   oneof result {
@@ -885,6 +1212,15 @@ message Response {
     PepperEnrolResult pepper_enrol = 41;
     RecordEventResult record_event = 42;
     BeginSecretUploadResult begin_secret_upload = 43;
+    BackupRunResult backup_run = 60;
+    BackupCancelResult backup_cancel = 61;
+    BackupStatusResult backup_status = 62;
+    ListBackupsResult list_backups = 63;
+    VerifyBackupResult verify_backup = 66;
+    PruneBackupsResult prune_backups = 67;
+    RestoreStartResult restore_start = 68;
+    RestoreStatusResult restore_status = 69;
+    DiscardRestoreResult discard_restore = 72;
   }
 }
 

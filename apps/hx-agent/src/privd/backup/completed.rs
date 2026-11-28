@@ -14,7 +14,7 @@ use hx_ipc::repo::pb;
 use hx_ipc::repo::{ID_LEN, MAX_FORGET};
 use serde::{Deserialize, Serialize};
 
-use super::slot::{FORMAT, RecordError, hex, parse_hex32};
+use super::slot::{FORMAT, RecordError, hex, parse_hex16, parse_hex32};
 use crate::privd::state::write_atomic;
 use crate::privd::timefmt::civil;
 
@@ -86,7 +86,9 @@ impl CompletedRecord {
             serde_json::from_slice(&bytes).map_err(|_| RecordError::Corrupt("completed.json"))?;
         if r.format != FORMAT
             || r.backups.len() > MAX_FORGET
-            || r.backups.iter().any(|b| b.id().is_none())
+            || r.backups
+                .iter()
+                .any(|b| b.id().is_none() || parse_hex16(&b.job_id).is_none())
         {
             return Err(RecordError::Corrupt("completed.json"));
         }
@@ -104,18 +106,20 @@ impl CompletedRecord {
 
     /// Adds a backup. At most 4 096 entries: past that the oldest *record* is dropped (the
     /// snapshot stays in the repository and is never forgotten: unrecorded means untouchable).
-    pub fn add(&mut self, entry: CompletedBackup) {
+    /// Returns whether the entry was added (`false` for a snapshot that is already recorded).
+    pub fn add(&mut self, entry: CompletedBackup) -> bool {
         if self
             .backups
             .iter()
             .any(|b| b.snapshot_id == entry.snapshot_id)
         {
-            return;
+            return false;
         }
         self.backups.push(entry);
         while self.backups.len() > MAX_FORGET {
             self.backups.remove(0);
         }
+        true
     }
 
     /// Removes the entries named by `ids` (after a `FORGET_PRUNE` that named them succeeded).
@@ -153,11 +157,15 @@ pub fn entry_from_result(
 }
 
 /// The retention rules (architecture section 9.7). Each count keeps the newest backup of each of
-/// the most recent buckets that have one; `last` keeps the newest backups outright.
+/// the most recent buckets that have one. **No rule counts backups**: a burst of backups (a
+/// compromised caller running many `BackupRun`s) fills one bucket only (ipc.md section 36,
+/// decision 26). Buckets are aligned to the UTC epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Retention {
-    /// The latest N backups.
-    pub last: usize,
+    /// The newest backup of each of the latest N windows of `window_secs` seconds.
+    pub windows: usize,
+    /// The length of a window of the `windows` rule.
+    pub window_secs: u64,
     /// One per UTC day for N days.
     pub daily: usize,
     /// One per ISO week (Monday first) for N weeks.
@@ -169,14 +177,16 @@ pub struct Retention {
 impl Retention {
     /// A backup every 12 h: the latest 14, 4 weekly and 6 monthly.
     pub const EVERY_12H: Self = Self {
-        last: 14,
+        windows: 14,
+        window_secs: 43_200,
         daily: 0,
         weekly: 4,
         monthly: 6,
     };
     /// A backup every 24 h: 7 daily, 4 weekly and 6 monthly.
     pub const EVERY_24H: Self = Self {
-        last: 0,
+        windows: 0,
+        window_secs: 86_400,
         daily: 7,
         weekly: 4,
         monthly: 6,
@@ -198,14 +208,16 @@ pub fn forget_list(record: &CompletedRecord, retention: &Retention) -> Vec<[u8; 
             .then(b.cmp(a))
     });
     let mut keep = vec![false; record.backups.len()];
-    for i in order.iter().take(FLOOR.max(retention.last)) {
+    for i in order.iter().take(FLOOR) {
         keep[*i] = true;
     }
-    type KeyOf = fn(u64) -> u64;
-    let buckets: [(usize, KeyOf); 3] = [
-        (retention.daily, |t| t / 86_400),
-        (retention.weekly, |t| (t / 86_400 + 3) / 7),
-        (retention.monthly, |t| {
+    let secs = retention.window_secs.max(1);
+    let window_key = move |t: u64| t / secs;
+    let buckets: [(usize, &dyn Fn(u64) -> u64); 4] = [
+        (retention.windows, &window_key),
+        (retention.daily, &|t| t / 86_400),
+        (retention.weekly, &|t| (t / 86_400 + 3) / 7),
+        (retention.monthly, &|t| {
             let (y, m, ..) = civil(t);
             u64::try_from(y).unwrap_or(0) * 12 + u64::from(m)
         }),
@@ -284,7 +296,8 @@ mod tests {
     #[test]
     fn the_floor_keeps_the_two_newest_whatever_the_rules_say() {
         let none = Retention {
-            last: 0,
+            windows: 0,
+            window_secs: 43_200,
             daily: 0,
             weekly: 0,
             monthly: 0,
@@ -307,7 +320,8 @@ mod tests {
         let forget = forget_list(
             &r,
             &Retention {
-                last: 0,
+                windows: 0,
+                window_secs: 43_200,
                 daily: 3,
                 weekly: 0,
                 monthly: 0,
@@ -325,7 +339,8 @@ mod tests {
         let sat = MONDAY - 2 * DAY;
         let r = record(&[(1, sat), (2, sun), (3, MONDAY), (4, MONDAY + DAY)]);
         let weekly = Retention {
-            last: 0,
+            windows: 0,
+            window_secs: 43_200,
             daily: 0,
             weekly: 2,
             monthly: 0,
@@ -336,7 +351,8 @@ mod tests {
             .collect();
         assert_eq!(kept, [2, 3, 4]);
         let monthly = Retention {
-            last: 0,
+            windows: 0,
+            window_secs: 43_200,
             daily: 0,
             weekly: 0,
             monthly: 2,
@@ -366,7 +382,8 @@ mod tests {
         // With 5 recorded backups all inside the daily rule's reach nothing is forgotten, and with
         // a tight rule only recorded ones are.
         let tight = Retention {
-            last: 0,
+            windows: 0,
+            window_secs: 43_200,
             daily: 0,
             weekly: 0,
             monthly: 0,
@@ -445,6 +462,139 @@ mod tests {
         }
         assert_eq!(big.backups.len(), MAX_FORGET);
         assert_eq!(big.backups[0].time_unix, 5);
+    }
+
+    /// Three weeks of backups at 03:00 and 15:00 (ids 1..=42, oldest first), then a burst of 14
+    /// backups in two hours on the last day (ids 100..=113): what a compromised caller can do.
+    fn burst_record() -> (CompletedRecord, u64) {
+        let mut entries: Vec<(u8, u64)> = (0..42u64)
+            .map(|i| {
+                (
+                    i as u8 + 1,
+                    MONDAY + (i / 2) * DAY + 3 * 3600 + (i % 2) * 12 * 3600,
+                )
+            })
+            .collect();
+        let burst_day = MONDAY + 21 * DAY;
+        for k in 0..14u64 {
+            entries.push((100 + k as u8, burst_day + 16 * 3600 + k * 480));
+        }
+        (record(&entries), burst_day)
+    }
+
+    fn regular_kept_days(r: &CompletedRecord, rule: &Retention, burst_day: u64) -> Vec<u64> {
+        let forget = forget_list(r, rule);
+        // The days (0 = MONDAY) before the burst day on which a regular backup survives.
+        (0..21u64)
+            .filter(|d| {
+                r.backups.iter().any(|b| {
+                    b.time_unix / DAY == MONDAY / DAY + d && !forget.contains(&b.id().unwrap())
+                })
+            })
+            .filter(|d| MONDAY + d * DAY < burst_day)
+            .collect()
+    }
+
+    #[test]
+    fn a_burst_of_backups_fills_one_window_and_forgets_nothing_good_every_12h() {
+        // S1: with "the latest 14 backups" the 14 burst backups used every kept slot and the
+        // three weeks before were forgotten at once.
+        let (r, burst_day) = burst_record();
+        let days = regular_kept_days(&r, &Retention::EVERY_12H, burst_day);
+        // The burst's day has no regular backup, so the other 13 windows are the 13 most recent
+        // occupied ones: they reach the afternoon of day 14 (6.5 days back). Older days survive
+        // only through the weekly and monthly buckets (here days 6 and 13).
+        assert!(days.contains(&14), "{days:?}");
+        assert_eq!(days, [6, 13, 14, 15, 16, 17, 18, 19, 20]);
+        // The burst window and the 12-hour window before it, then 12 windows back: the six
+        // days before the burst day all keep a backup.
+        for d in 15..21 {
+            assert!(days.contains(&d), "day {d} lost its backups: kept {days:?}");
+        }
+        // The burst itself kept only what the windows and the floor allow: one newest backup of
+        // its window and the floor's second, not 14.
+        let forget = forget_list(&r, &Retention::EVERY_12H);
+        let burst_kept = (100..=113u8).filter(|n| !forget.contains(&id(*n))).count();
+        assert!(burst_kept <= 2, "{burst_kept} of the burst were kept");
+        // Never more forgotten than there are old windows' worth: the recent week is intact.
+        let kept_regular = (1..=42u8).filter(|n| !forget.contains(&id(*n))).count();
+        assert!(kept_regular >= 12, "{kept_regular}");
+    }
+
+    #[test]
+    fn a_burst_of_backups_forgets_no_recent_day_every_24h() {
+        let (r, burst_day) = burst_record();
+        let days = regular_kept_days(&r, &Retention::EVERY_24H, burst_day);
+        // 7 daily buckets: the burst's day and the 6 before it; day 14 is the eighth.
+        assert!(!days.contains(&14), "{days:?}");
+        for d in 15..21 {
+            assert!(days.contains(&d), "day {d} lost its backups: kept {days:?}");
+        }
+        let forget = forget_list(&r, &Retention::EVERY_24H);
+        let burst_kept = (100..=113u8).filter(|n| !forget.contains(&id(*n))).count();
+        assert!(burst_kept <= 2, "{burst_kept} of the burst were kept");
+    }
+
+    #[test]
+    fn windows_are_aligned_to_the_utc_epoch_and_hold_one_backup_each() {
+        // 00:30, 11:59 (same window), 12:00 (next), and the day after.
+        let r = record(&[
+            (1, MONDAY + 1800),
+            (2, MONDAY + 43_199),
+            (3, MONDAY + 43_200),
+            (4, MONDAY + DAY),
+            (5, MONDAY + DAY + 100),
+        ]);
+        let rule = Retention {
+            windows: 14,
+            window_secs: 43_200,
+            daily: 0,
+            weekly: 0,
+            monthly: 0,
+        };
+        let kept: Vec<u8> = (1..=5)
+            .filter(|n| !forget_list(&r, &rule).contains(&id(*n)))
+            .collect();
+        // Newest of window 1 (ids 1,2) is 2; of window 2 is 3; of the third (4,5) is 5; the
+        // floor keeps 5 and 4.
+        assert_eq!(kept, [2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn the_time_of_an_entry_is_the_one_the_caller_gives_never_the_workers() {
+        // The worker's `JobResult` has no time; privd's clock is the only source.
+        let r = pb::JobResult {
+            ok: true,
+            snapshot_id: Bytes::copy_from_slice(&id(7)),
+            ..Default::default()
+        };
+        assert_eq!(
+            entry_from_result(&"a".repeat(32), 1234, &r)
+                .unwrap()
+                .time_unix,
+            1234
+        );
+    }
+
+    #[test]
+    fn add_says_whether_it_added_and_a_malformed_job_id_is_an_unreadable_record() {
+        let mut r = CompletedRecord::default();
+        assert!(r.add(entry(1, 100)));
+        assert!(!r.add(entry(1, 200)), "a duplicate is not added");
+        assert_eq!(r.backups.len(), 1);
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("completed.json");
+        let mut bad = entry(2, 100);
+        bad.job_id = "not hex".into();
+        let rec = CompletedRecord {
+            backups: vec![bad],
+            ..CompletedRecord::default()
+        };
+        rec.store(&p).unwrap();
+        assert!(matches!(
+            CompletedRecord::load(&p),
+            Err(RecordError::Corrupt(_))
+        ));
     }
 
     #[test]

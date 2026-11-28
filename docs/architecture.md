@@ -592,7 +592,7 @@ The Drive backend is hash-xcreen's own wrapper over OpenDAL's `gdrive` service (
 - Fixed wall-clock times chosen by the user (for example 03:00 and 15:00), in the server's timezone, with a few minutes of random offset.
 - Missed runs (server off, agent down) run shortly after start-up if the last success is older than the interval.
 - Never overlapping: a run that would start while one is active is skipped and logged.
-- Low CPU and I/O priority: the helper container runs with the lowest `limits.cpu.priority` and `limits.disk.priority`. Upload capped at ~50% of measured upstream while a client is connected; full speed otherwise; the cap is enforced by the Drive helper on `hx-privd`'s `SetUploadRate`.
+- Low CPU and I/O priority: the helper container runs with the lowest `limits.cpu.priority` and `limits.disk.priority`. Upload capped while a client is connected; full speed otherwise. The cap is the larger of 128 KiB/s and half of the uplink that `hx-privd` measures from its own uploads (while uncapped, kept across restarts), and 512 KiB/s until an uplink has been measured; it is lifted 60 s after the client leaves. gatewayd tells privd whether a client is connected (`SetClientPresence`, refreshed every 5 minutes, expiring after 15), and the cap is enforced by the Drive helper on `hx-privd`'s `SetUploadRate` ([ipc.md](ipc.md) §6.14, §29).
 
 ### 9.6 Failures
 
@@ -610,11 +610,11 @@ The Drive backend is hash-xcreen's own wrapper over OpenDAL's `gdrive` service (
 ### 9.7 Quota, retention and verification
 
 - Free Google storage (15 GB) is shared with Gmail and Photos. The wizard estimates the first backup and typical increments before enabling backups.
-- Before each run, compare free Drive space with the estimated new data. Free space comes from Drive's `about.storageQuota`, which counts the trash, not from the sum of the repository's pack sizes. Warnings at 80% and 95%.
+- Before each run, compare free Drive space with the estimated new data. Free space comes from Drive's `about.storageQuota`, which counts the trash, not from the sum of the repository's pack sizes. The estimate is twice the largest increment of the last seven backups (at least 64 MiB), or half of the desktop's used disk for a first backup; a run that would not fit is not started ([ipc.md](ipc.md) §29). Warnings at 80% and 95%.
 - **Deleting on Drive is permanent.** A Drive delete through OpenDAL only moves the file to the trash, which still counts against the quota (S4: 2.8 GB pruned, quota unchanged). hash-xcreen's backend therefore ends every removal with `DELETE files/{id}` on its own files, which `drive.file` allows. It never calls `files.emptyTrash`, which would delete the user's other trashed files. Folders are deleted leaves first: Drive refuses a recursive delete of a folder with children (403 `appNotAuthorizedToChild`).
 - Pruning uses `--instant`; otherwise rustic keeps removed packs for 23 hours. `hx-privd` chooses which snapshots to forget (from the retention rules and the floor of the two most recent successful ones, counted only among the backups it recorded itself as completed: a snapshot it did not record is never forgotten automatically) and puts that list in the job; the worker may remove only those snapshots, and `hx-privd` refuses any other removal ([ipc.md](ipc.md) §30).
 - **Drive full**: prune oldest backups automatically, never below the two most recent successful ones; if still short, stop and notify.
-- Retention defaults: every 12h keeps the latest 14 + 4 weekly + 6 monthly; every 24h keeps 7 daily + 4 weekly + 6 monthly. Editable per server.
+- Retention defaults: every 12h keeps the newest backup of each of the 14 most recent 12-hour windows that contain a backup + 4 weekly + 6 monthly (never "the latest 14 backups": a burst of backups must fill one window, not the whole rule; [ipc.md](ipc.md) §36 decision 26); every 24h keeps the newest backup of each of the 7 most recent days that contain a backup + 4 weekly + 6 monthly. Editable per server.
 - Pruning runs weekly.
 - Verification: weekly metadata check; monthly download of a random 5% sample. The app shows a "Last verified" date.
 

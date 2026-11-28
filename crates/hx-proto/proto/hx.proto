@@ -581,6 +581,10 @@ enum ServerAttention {
   SERVER_ATTENTION_PASSWORD_LOCKED = 5;
   SERVER_ATTENTION_UPDATE_ROLLED_BACK = 6;
   SERVER_ATTENTION_HOST_DOCKER_FORWARDING = 7;
+  // Backups cannot reach Google Drive: reconnect it (host-wide; ipc.md v0.9, protocol.md 5.11).
+  SERVER_ATTENTION_DRIVE_RECONNECT = 8;
+  // Another server now uses this desktop's backup; scheduled backups stopped.
+  SERVER_ATTENTION_BACKUP_TAKEN_OVER = 9;
 }
 
 enum ServerDesktopState {

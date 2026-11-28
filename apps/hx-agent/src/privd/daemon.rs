@@ -177,7 +177,7 @@ pub struct Daemon<T: Transport + Clone + 'static> {
     pub(crate) image_dir_lock: tokio::sync::Mutex<()>,
     /// Serialises the read-decide-write of `uninstall-state` (`cmd::uninstall`).
     pub(crate) uninstall_gate: Mutex<()>,
-    /// The backup job runner (ipc.md Part 3; its commands are W5b).
+    /// The backup job runner (ipc.md Part 3; its commands are `cmd::backup`, section 6.14).
     pub(crate) backup: DaemonRunner<T>,
     /// This daemon's own `Arc`, so that a command can hand work to a task that outlives it (the
     /// restarts after `ApplyUpdate` answers).
@@ -874,6 +874,15 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
             Command::PepperVerify(r) => pepper_cmds::verify(self, ctx, r).await,
             Command::PepperEnrol(r) => pepper_cmds::enrol(self, ctx, r).await,
             Command::RecordEvent(r) => admin::record_event(self, ctx, r),
+            Command::BackupRun(r) => backup::backup_run(&self.backup, ctx, r).await,
+            Command::BackupCancel(r) => backup::backup_cancel(&self.backup, ctx, r).await,
+            Command::BackupStatus(r) => backup::backup_status(&self.backup, ctx, r).await,
+            Command::ListBackups(r) => backup::list_backups(&self.backup, ctx, r).await,
+            Command::VerifyBackup(r) => backup::verify_backup(&self.backup, ctx, r).await,
+            Command::PruneBackups(r) => backup::prune_backups(&self.backup, ctx, r).await,
+            Command::RestoreStart(r) => backup::restore_start(&self.backup, ctx, r).await,
+            Command::RestoreStatus(r) => backup::restore_status(&self.backup, ctx, r).await,
+            Command::DiscardRestore(r) => backup::discard_restore(&self.backup, ctx, r).await,
             // UpgradeIncus and the reserved Phase 2 commands never get here (`reserved`), but the
             // match stays total.
             _ => Err(CmdError::unimplemented("reserved command")),

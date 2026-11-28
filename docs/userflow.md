@@ -44,7 +44,7 @@ flowchart TD
 5. **Backups** *(Phase 2; the Phase 1 app has no Backups step and records backups as off)*:
    - **Connect Google Drive** opens the user's normal browser for Google sign-in; the app returns to the wizard when done. Can be skipped.
    - Schedule: every 12h, every 24h, or off; backup times (for example 03:00 and 15:00).
-   - Retention: defaults shown, editable (every 12h keeps the latest 14, 4 weekly and 6 monthly; every 24h keeps 7 daily, 4 weekly and 6 monthly, architecture §9.7).
+   - Retention: defaults shown, editable (every 12h keeps one backup in each of the 14 most recent 12-hour windows that have one, 4 weekly and 6 monthly; every 24h keeps 7 daily, 4 weekly and 6 monthly, architecture §9.7).
    - Estimated size: "About 6.2 GB first backup, then about 50–300 MB per backup", with a warning if Drive does not have room.
    - **Recovery key**: shown once. The user saves it and re-types a few of its words to continue.
 6. **Resources**: CPU, memory and disk sliders limited to what the server has. Advanced: port, and a domain (recorded only for now). *Enable web access* is a Phase 3 control and is hidden in Phase 1.
@@ -186,6 +186,7 @@ Rows about backups and Drive are *Phase 2* and hidden in the Phase 1 app.
 |---|---|
 | Backup failed | Red badge on the server card and a desktop notification; details and **Retry** in Backups |
 | Google Drive disconnected | "Action needed: reconnect Google Drive" with a **Reconnect** button |
+| Backup used by another server | "This backup is now used by another server"; scheduled backups stop until the user takes the backup back (the server details list it from this version on, as a sentence; the action is *Phase 2*, part 2C) |
 | Drive above 80% / 95% | Warning badge with a breakdown of space used |
 | Drive full | Old backups pruned automatically (never below the two latest); if still full, backups stop and the user is told why |
 | Backups missing from Drive | Red warning: backups were deleted outside the app |

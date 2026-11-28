@@ -162,7 +162,8 @@ waiters and a 10 s wait). `Ping` is answered at once, at most 10 times a second.
 | DestroyDesktop | implemented |
 | Uninstall | implemented, narrowed to what privd created (see "Uninstall"); the CLI removes units, credentials, binaries and gatewayd's state |
 | ResetLockout, EnrolOwnerKey | implemented |
-| UpgradeIncus, BeginSecretUpload, every Phase 2 command (`BackupRun`, `BackupStatus`, ... of ipc.md 6.14) | `UNIMPLEMENTED` (reserved); the runner underneath them exists (see "The backup job runner") |
+| BackupRun, BackupCancel, BackupStatus, ListBackups, VerifyBackup, PruneBackups, RestoreStart, RestoreStatus, DiscardRestore | implemented over the job runner (ipc.md 6.14, W5b-1; `cmd/backup.rs`; see "The backup job runner"); `SetClientPresence` and the upload cap and quota check are W5b-2 |
+| UpgradeIncus, BeginSecretUpload, SetBackupSchedule, SetBackupCredentials, RestoreConfirm, GenerateRecoveryKey | `UNIMPLEMENTED` (reserved) |
 | PepperVerify, PepperEnrol, RecordEvent | implemented |
 
 ## The backup job runner
@@ -172,11 +173,12 @@ job kind and its spec it takes the job slot, writes the job record, opens the jo
 creates the snapshot and the ephemeral helper container, runs the sandboxed worker over the link,
 relays its requests to the Drive helper (the section 30 policy on every request, SHA-256 of every
 write), maps its progress, enforces liveness, deadlines and cancel, and cleans up. The client
-commands of ipc.md 6.14 are not wired yet (W5b): the runner's internal API is what they will use.
+commands of ipc.md 6.14 (W5b-1) are thin over the runner's internal API: they start jobs detached,
+watch them and read the records, and no request cancel ever cancels a job.
 
 | Item | Use |
 |---|---|
-| `Daemon::backups()` | the `JobRunner` (`start`, `status`, `cancel`, `completed`, `resume_point`) |
+| `Daemon::backups()` | the `JobRunner` (`start`, `status`, `current`, `watch`, `cancel_job`, `history`, `backoff`, `completed`, `resume_point`, `discard_resume`) |
 | `JobRunner::start(JobRequest)` | admission, then the job runs in the background; returns a `JobHandle` (`status`, `watch`, `progress`, `cancel`, `finished`) |
 | `Daemon::recover_backups()` | crash recovery; `serve` starts it, and `start` refuses jobs until it has finished |
 | `Daemon::backup_teardown(desktops)` | what `DestroyDesktop` and `Uninstall` run first: cancels the active job, removes helpers, restore targets (all of them), sockets and records |
@@ -185,7 +187,9 @@ commands of ipc.md 6.14 are not wired yet (W5b): the runner's internal API is wh
 Files, all under `/var/lib/hx/backup/` (root, 0700; every write atomic): `server-id` (32 hex digits),
 and per desktop `job.json` (the slot's record, present only while a job runs or its cleanup
 failed), `completed.json` (the backups privd completed: the **only** input of retention),
-`resume.json` (a kept restore target) and `backoff.json` (writing jobs are refused until then).
+`resume.json` (a kept restore target), `backoff.json` (writing jobs are refused until then) and
+`history.json` (the last finished job of each kind and the last successful check, what `BackupStatus`
+shows; informational, a new file no older privd reads).
 The exact fields are in ipc.md section 35. A record that does not parse is never reset: that
 desktop refuses jobs and an administrator looks at the file.
 

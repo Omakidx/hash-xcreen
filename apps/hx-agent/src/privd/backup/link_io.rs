@@ -834,6 +834,16 @@ mod tests {
             job_id: Bytes::from(vec![1u8; 16]),
         })))
         .unwrap();
+        // The writer thread sends the Hello on its own schedule; on a loaded host it may not
+        // have run yet. Wait for it, so that only the pongs below can count.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while link.q.ctl_bytes() != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the Hello was never written"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // The peer never reads: 100 000 pongs are still only one pending frame.
         for n in 0..100_000u64 {
             link.pong(n).expect("a pong is never refused");

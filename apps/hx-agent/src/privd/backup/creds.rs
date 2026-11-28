@@ -74,6 +74,12 @@ pub fn read_backup_key(
     Ok(buf)
 }
 
+/// Whether the backup key credential exists at all (a link counts: reading it refuses a link).
+/// Its content is not read; a host that never set backups up has none.
+pub fn backup_key_present(dir: Option<&Path>) -> bool {
+    dir.is_some_and(|d| std::fs::symlink_metadata(d.join("backup-key")).is_ok())
+}
+
 /// Whether the sealed Drive token credential exists as a regular file. Its content is never read.
 pub fn drive_token_present(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
