@@ -360,13 +360,13 @@ The release gate must reject it.
 
 ## Measuring privd's memory
 
-`MemoryMax=` of `hx-privd.service` is a decision of its own under `mlockall` (ipc.md section 36, decision 24), so it comes from a measurement. The harness is `tests/privd_memory_measure.rs`; it is `#[ignore]`d (CI does not run it, and a plain `cargo test` of its binary skips it), moves several GiB through unix sockets and needs `ulimit -l` of at least 4 GiB (or unlimited) for the locked mappings of the default `list` mode. Run it in release mode, one cargo at a time:
+`MemoryMax=` of `hx-privd.service` is a decision of its own under `mlockall` (ipc.md section 36, decision 24), so it comes from a measurement. The harness is `tests/privd_memory_measure.rs`; it is `#[ignore]`d (CI does not run it, and a plain `cargo test` of its binary skips it), moves several GiB through unix sockets and needs `ulimit -l` of at least 4 GiB (or unlimited) for the locked mappings of the default `instances` mode. Run it in release mode, one cargo at a time:
 
 ```text
 cargo test --release -j 4 -p hx-agent --test privd_memory_measure -- --ignored --nocapture privd_memory_worst_case
 ```
 
-It re-executes the test binary as the measured process (`privd_memory_child`, marker `HX_PRIVD_MEASURE_CHILD`), so only privd's side is measured: it calls `hardening::apply()` (`mlockall`; a failure fails the run), builds a 4-worker runtime like `bin/hx-privd.rs`, and runs 4 BACKUP jobs through the real `JobRunner` plus 8 concurrent Incus requests, while the fake workers, Drive helper and Incus live in the parent. The parent samples `/proc/<pid>/status` every 10 ms. Knobs (environment): `HX_MEASURE_INCUS` (`list` by default: `Client::list_images()` on a body at the Incus cap, `MAX_BODY`, 4 MiB; `raw`: the body only; `off`), `HX_MEASURE_INCUS_MIB` (body size in MiB, at most the cap), `HX_MEASURE_RELAY` (`on` or `off`), `HX_MEASURE_ROUNDS` (writes per slot per job, default 3), `HX_MEASURE_INCUS_ROUNDS`. `HX_MEASURE_INCUS=off` gives the relay's CPU per GiB. The binary's text is larger than `hx-privd`'s, so the figures overestimate.
+It re-executes the test binary as the measured process (`privd_memory_child`, marker `HX_PRIVD_MEASURE_CHILD`), so only privd's side is measured: it calls `hardening::apply()` (`mlockall`; a failure fails the run), builds a 4-worker runtime like `bin/hx-privd.rs`, and runs 4 BACKUP jobs through the real `JobRunner` plus 8 concurrent Incus requests, while the fake workers, Drive helper and Incus live in the parent. The parent samples `/proc/<pid>/status` every 10 ms. Knobs (environment): `HX_MEASURE_INCUS` (`instances` by default: `Client::list_restore_targets()` on synthetic instance records of about 6 KiB up to the Incus cap, `MAX_BODY`, 4 MiB; `images`: `Client::list_images()`, the cheapest decode; `raw`: the body only; `off`), `HX_MEASURE_INCUS_MIB` (body size in MiB, at most the cap), `HX_MEASURE_RELAY` (`on` or `off`), `HX_MEASURE_ROUNDS` (writes per slot per job, default 3), `HX_MEASURE_INCUS_ROUNDS`. `HX_MEASURE_INCUS=off` gives the relay's CPU per GiB. The binary's text is larger than `hx-privd`'s, so the figures overestimate.
 
 ## Unit hardening
 

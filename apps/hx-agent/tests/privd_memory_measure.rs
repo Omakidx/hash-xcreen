@@ -32,15 +32,15 @@
 //!   one command at a time on each. The fake holds the 8 responses back until all 8 have arrived,
 //!   so that the 8 bodies are held at once, round after round.
 //!
-//! Incus mode `list` (default) calls `Client::list_images()` on a body of image records the size of the cap:
+//! Incus mode `instances` (default) calls `Client::list_restore_targets()` (`GET /1.0/instances?recursion=1`, the listing recovery really makes) on synthetic instance records of about 6 KiB up to the cap; mode `images` calls `Client::list_images()` on image records (the cheapest decode);
 //! the body is collected, parsed into a `serde_json::Value`, cloned and decoded, which is what
-//! privd really does with a listing. Mode `raw` stops at the transport (the body only). Both are
+//! privd really does with a listing. Mode `raw` stops at the transport (the body only). All are
 //! reported, because decision 24's estimate counted the bodies only.
 //!
 //! # Knobs (environment variables, all optional)
 //!
 //! `HX_MEASURE_ROUNDS` (default 3): writes per slot per job, so each job relays `4 * rounds` writes.
-//! `HX_MEASURE_INCUS` (`list`, `raw` or `off`; default `list`). `HX_MEASURE_RELAY` (`on` or `off`;
+//! `HX_MEASURE_INCUS` (`instances`, `images`, `raw` or `off`; default `instances`). `HX_MEASURE_RELAY` (`on` or `off`;
 //! default `on`). `HX_MEASURE_INCUS_ROUNDS` (default 6): rounds of 8 requests, when no relay runs (with the relay the Incus load lasts as long as the jobs). `HX_MEASURE_INCUS_MIB` (default and at most the cap, `MAX_BODY`, in MiB): the size of the Incus body.
 //!
 //! # Reading the figures
@@ -659,6 +659,70 @@ fn serve_incus(mut conn: UnixStream, body: Arc<Vec<u8>>, gate: Arc<Gate>, group:
     }
 }
 
+/// A sync envelope whose metadata is a list of synthetic instance records of about 6 KiB (config,
+/// devices, expanded_config and expanded_devices maps as `GET /1.0/instances?recursion=1` returns
+/// them), `target` bytes in all. A few records carry the `user.hx.kind` marker that
+/// `list_restore_targets` looks for.
+fn instance_listing(target: usize) -> Vec<u8> {
+    let head = br#"{"type":"sync","status":"Success","status_code":200,"operation":"","error_code":0,"error":"","metadata":["#;
+    let tail = b"]}";
+    let mut out = Vec::with_capacity(target);
+    out.extend_from_slice(head);
+    let kv = |prefix: &str, n: usize, i: u64| -> String {
+        (0..n)
+            .map(|k| {
+                format!(
+                    r#""{prefix}.key-{k:02}":"value-{i}-{k}-0123456789abcdef0123456789abcdef0123456789""#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let devices = |n: usize| -> String {
+        (0..n)
+            .map(|k| {
+                format!(
+                    r#""dev{k}":{{"type":"disk","path":"/mnt/dev{k}","source":"/var/lib/incus/storage-pools/hx/custom/vol{k}","pool":"hx","readonly":"false"}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let mut i = 0u64;
+    let mut records = 0usize;
+    loop {
+        let marker = if i.is_multiple_of(50) {
+            r#""user.hx.kind":"restore-target","user.hx.job":"00112233445566778899aabbccddeeff","#
+        } else {
+            ""
+        };
+        let rec = format!(
+            r#"{{"architecture":"x86_64","config":{{{marker}"image.os":"Ubuntu","image.release":"noble","limits.cpu":"2","limits.memory":"4GiB","volatile.base_image":"{fp:064x}","volatile.eth0.hwaddr":"10:66:6a:00:00:{m:02x}",{cfg}}},"devices":{{{dev}}},"ephemeral":false,"profiles":["default","hx"],"stateful":false,"description":"desktop {i}","created_at":"2026-11-01T00:00:00Z","expanded_config":{{"image.os":"Ubuntu","limits.cpu":"2",{ecfg}}},"expanded_devices":{{{edev},"eth0":{{"name":"eth0","network":"hxbr0","type":"nic"}},"root":{{"path":"/","pool":"hx","type":"disk","size":"40GiB"}}}},"name":"hx-{i:08x}","status":"Running","status_code":103,"last_used_at":"2026-11-02T00:00:00Z","location":"none","type":"container","project":"default"}}"#,
+            fp = (i as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835),
+            m = i % 256,
+            cfg = kv("user.test", 22, i),
+            ecfg = kv("user.expanded", 30, i),
+            dev = devices(4),
+            edev = devices(4),
+        );
+        if out.len() + rec.len() + tail.len() + 1 > target {
+            break;
+        }
+        if i > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(rec.as_bytes());
+        i += 1;
+        records += 1;
+    }
+    out.extend_from_slice(tail);
+    println!(
+        "instance records: {records}, average {} bytes",
+        out.len() / records.max(1)
+    );
+    out
+}
+
 /// A sync envelope whose metadata is a list of image records, `target` bytes in all.
 fn image_listing(target: usize) -> Vec<u8> {
     let head = br#"{"type":"sync","status":"Success","status_code":200,"operation":"","error_code":0,"error":"","metadata":["#;
@@ -709,7 +773,7 @@ fn privd_memory_child() {
 async fn child_main(dir: PathBuf) {
     use tokio::io::{AsyncBufReadExt, BufReader as TBufReader};
     let rounds_incus = env_usize("HX_MEASURE_INCUS_ROUNDS", 6);
-    let incus_mode = env_or("HX_MEASURE_INCUS", "list");
+    let incus_mode = env_or("HX_MEASURE_INCUS", "instances");
     let relay = env_or("HX_MEASURE_RELAY", "on") == "on";
     let cfg = BackupConfig {
         state_dir: dir.join("state"),
@@ -793,8 +857,14 @@ async fn child_main(dir: PathBuf) {
                         .await
                         .map(|r| r.body.len())
                         .map_err(|e| e.to_string())
-                    } else {
+                    } else if mode == "images" {
                         c.list_images()
+                            .await
+                            .map(|v| v.len())
+                            .map_err(|e| e.to_string())
+                    } else {
+                        // The instance listing privd really uses (recovery, helper cleanup).
+                        c.list_restore_targets()
                             .await
                             .map(|v| v.len())
                             .map_err(|e| e.to_string())
@@ -888,7 +958,7 @@ fn privd_memory_worst_case() {
     use std::os::unix::fs::PermissionsExt;
     let rounds = env_usize("HX_MEASURE_ROUNDS", 3);
     let relay = env_or("HX_MEASURE_RELAY", "on") == "on";
-    let incus_mode = env_or("HX_MEASURE_INCUS", "list");
+    let incus_mode = env_or("HX_MEASURE_INCUS", "instances");
 
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().to_path_buf();
@@ -921,7 +991,11 @@ fn privd_memory_worst_case() {
         });
     }
     // The fake Incus.
-    let listing = Arc::new(image_listing(incus_body()));
+    let listing = Arc::new(if incus_mode == "images" {
+        image_listing(incus_body())
+    } else {
+        instance_listing(incus_body())
+    });
     assert!(listing.len() <= hx_provision::incus::MAX_BODY);
     let incus_listener = UnixListener::bind(p.join("incus.sock")).unwrap();
     {
