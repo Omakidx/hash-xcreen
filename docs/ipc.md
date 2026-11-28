@@ -174,9 +174,9 @@ Progress is lossy and bounded: at most 10 per second per request, at most 256 bu
 |---|---|
 | `INVALID_ARGUMENT` | A validation rule failed. `message` names the field. |
 | `PERMISSION_DENIED` | The role may not call this command, or the command may not take this argument from this role. |
-| `FAILED_PRECONDITION` | Wrong state: setup window closed, desktop not ready, `needs_attention` set, an uninstall in progress (`detail` `UNINSTALLING`, §6.13). `detail` says which. |
-| `NOT_FOUND` | Unknown desktop or snapshot id. |
-| `RESOURCE_EXHAUSTED` | Rate limit, concurrency cap, host headroom, pool space, desktop cap. Retryable with `retry_after_ms` where known. |
+| `FAILED_PRECONDITION` | Wrong state: setup window closed, desktop not ready, `needs_attention` set, an uninstall in progress (`detail` `UNINSTALLING`, §6.13), and the refusals of the backup commands (`detail` `BACKUP_RECOVERING`, `BACKUP_BACKOFF`, `BACKUP_NOT_CONFIGURED`, `RESTORE_PENDING`, `BACKUP_RECORD`, §6.14). `detail` says which. |
+| `NOT_FOUND` | Unknown desktop, snapshot id or job id (a snapshot id of `RestoreStart` that privd did not record, §6.14). |
+| `RESOURCE_EXHAUSTED` | Rate limit, concurrency cap, host headroom, pool space, desktop cap. Retryable with `retry_after_ms` where known; a job already running is `detail` `JOB_RUNNING` (§6.14). |
 | `DEADLINE_EXCEEDED` / `CANCELLED` | Deadline hit or `Cancel` received. |
 | `UNAVAILABLE` | Incus (or another dependency) cannot be reached. Retryable. |
 | `UNIMPLEMENTED` | Command reserved or not available in this release. |
@@ -723,11 +723,11 @@ Cancels the active job of the desktop, **of any kind** (a `RESTORE` too; a cance
 | `backoff_until_unix`, `backoff_reason` | a running back-off (§31): 0 and `UNSPECIFIED` when there is none; `DAILY_LIMIT`, `POLICY_DENIED`, `INTEGRITY`, `TOO_LARGE`, `TAKEOVER` |
 | `quota` (`DriveQuota`) | the last Drive quota privd read (`limit`, `usage`, `usage_in_trash`, `checked_unix`) and the estimate the quota check used; **absent until W5b-2** |
 | `upload` (`UploadCap`) | `client_active`, the cap in bytes a second and the uplink estimate; **absent until W5b-2** |
-| `restore_kept` | a restore target is kept (`resume.json`, §35) |
+| `restore_kept` | a restore target is kept (`resume.json`, §35); false when the record cannot be read |
 | `last_verified_unix`, `last_verified_read_data_percent` | the time of the last successful `CHECK` and its read-data percentage (0 when none; §35) |
 | `watch_ended_by_time` | the answer ended because `watch_s` passed, not because the job did |
 
-A `job_id` filter must name the current job or one of `last`, else `NOT_FOUND`. **The watch.** With `watch_s` 0 the answer is immediate. With `watch_s` from 1 to 600 and a matching job running, privd subscribes to the job: while it runs it sends `Progress` frames (§4: `stage` `BACKUP` or `RESTORE`, `index`, `total`, `step`, `percent`, `bytes_done`, `bytes_total`, `transfer_bytes`, with this request's `request_id`) whenever the job's progress changes, at most 10 a second (§33) and lossy (§4), and it answers with the full status when the job finishes or when `watch_s` has passed (`watch_ended_by_time` true), whichever is first. No matching job running: the answer is immediate. A `Cancel` frame for the watch ends the watch with `CANCELLED` and **never touches the job**; so do a deadline and a closed connection. The status answered at the end of a watch includes the job just finished in `last`.
+A job that is finishing appears in `last` and no longer in `current`. A `job_id` filter must name the current job or one of `last`, else `NOT_FOUND`. **The watch.** With `watch_s` 0 the answer is immediate. With `watch_s` from 1 to 600 and a matching job running, privd subscribes to the job: while it runs it sends `Progress` frames (§4: `stage` `BACKUP` or `RESTORE`, `index`, `total`, `step`, `percent`, `bytes_done`, `bytes_total`, `transfer_bytes`, with this request's `request_id`) whenever the job's progress changes, at most 10 a second (§33) and lossy (§4), and it answers with the full status when the job finishes or when `watch_s` has passed (`watch_ended_by_time` true), whichever is first. No matching job running: the answer is immediate. A `Cancel` frame for the watch ends the watch with `CANCELLED` and **never touches the job**; so do a deadline and a closed connection. The status answered at the end of a watch includes the job just finished in `last`.
 
 #### `ListBackups` {`desktop_id`, `before_unix` (0 = from the newest), `limit` (0 means 64, else 1 to 256)} → {`entries`, `total`, `more`}
 
@@ -735,7 +735,7 @@ The backups privd recorded (`completed.json`, §35), newest first, those with `t
 
 #### `VerifyBackup` {`desktop_id`, `read_data_percent` (0 to 100)} → {`job_id`}
 
-Starts a `CHECK` job (§28; 0 checks the metadata only). It reads and does not write, so a back-off does not refuse it (it is how an `INTEGRITY` back-off is diagnosed). A failed check raises the owner alert `CHECK_FAILED` (§31) and sets no back-off. A successful check updates "last verified" in `history.json` (§35).
+Starts a `CHECK` job (§28; 0 checks the metadata only). It reads and does not write, so a back-off does not refuse it (it is how an `INTEGRITY` back-off is diagnosed). A failed check raises the owner alert `CHECK_FAILED` (§31; a check that was cancelled did not fail and raises none) and sets no back-off. A successful check updates "last verified" in `history.json` (§35).
 
 #### `PruneBackups` {`desktop_id`, `retention` (`EVERY_12H` or `EVERY_24H`)} → {`job_id`, `forget_count`, `forget_remaining`}
 
@@ -747,7 +747,7 @@ Starts a `RESTORE` job (§28) into a temporary target instance; it never touches
 
 #### `RestoreStatus` {`desktop_id`, `job_id` (optional), `watch_s`} → {`state`, `current`, `last`, `kept`, `confirm_available`, `recovery`, `watch_ended_by_time`}
 
-`state` is `RUNNING` while a `RESTORE` is the active job, else `KEPT` while a target is kept, else `NONE`. `current` is set only when the active job is a `RESTORE`; `last` is the last finished `RESTORE`; `kept` (`RestorePoint` {`snapshot_id`, `job_id` of the job that created the target, `completed` (set when the last finished restore of this snapshot is known to have succeeded or failed), `target` (Admin only)}) is set while a target is kept; `confirm_available` is false in W5b; `recovery` and `watch_ended_by_time` are as in `BackupStatus`. A `job_id` must name the current restore or the last one, else `NOT_FOUND`. The watch is that of `BackupStatus` and follows the active job only when it is a `RESTORE`.
+`state` is `RUNNING` while a `RESTORE` is the active job, else `KEPT` while a target is kept, else `NONE`. `current` is set only when the active job is a `RESTORE`; `last` is the last finished `RESTORE`; `kept` (`RestorePoint` {`snapshot_id`, `job_id` of the job that created the target, `completed` (set when the last finished restore of this snapshot is known to have succeeded or failed), `target` (Admin only)}) is set while a target is kept; `confirm_available` is false in W5b; `recovery` and `watch_ended_by_time` are as in `BackupStatus`. A `job_id` must name the current restore or the last one, else `NOT_FOUND`. A kept-target record that cannot be read is `FAILED_PRECONDITION` (`BACKUP_RECORD`). The watch is that of `BackupStatus` and follows the active job only when it is a `RESTORE`.
 
 #### `DiscardRestore` {`desktop_id`} → {`discarded`}
 
@@ -1549,7 +1549,7 @@ On every `Write` except `CONFIG`, privd computes SHA-256 over the streamed body 
 | `DAILY_LIMIT` | back-off of 1 hour for writing jobs (§35, `backoff.json`) |
 | `POLICY_DENIED`, `INTEGRITY`, `TOO_LARGE` (a `Write` of a `PACK` or `INDEX` over 72 MiB, §25) | the helper is killed, the Drive session closed without `Bye`, audit (job id, kind, class), back-off of 1 hour for writing jobs; `INTEGRITY` also raises the owner alert |
 | `JobResult` `WorkerError::INTEGRITY` (the engine's own refusal before a prune) | audit, the owner alert, back-off of 1 hour for writing jobs; never retried in a loop |
-| a failed `CHECK` (v0.9) | the owner alert `CHECK_FAILED`, no back-off (a check only reads) |
+| a failed `CHECK` (v0.9; not one that was cancelled) | the owner alert `CHECK_FAILED`, no back-off (a check only reads) |
 | `QUOTA_SHORT` (W5b-2; a privd failure, not a repository class) | the owner alert `DRIVE_FULL`, no back-off, nothing was uploaded |
 | `QUOTA_EXCEEDED`, `TRANSIENT`, `RATE_LIMITED`, `UNAVAILABLE` | none beyond the failure (the scheduler reschedules, the drive-full prune is 2B) |
 
