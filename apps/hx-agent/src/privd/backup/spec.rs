@@ -321,6 +321,7 @@ mod tests {
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
+            disk_used_bytes: None,
         }
     }
 
@@ -375,6 +376,7 @@ mod tests {
         let f = DesktopFacts {
             recipe: "x\u{1b}y".into(),
             config: Default::default(),
+            disk_used_bytes: None,
         };
         let m = manifest_input(&f, "1");
         assert_eq!(m.distro.unwrap().id, "unknown");

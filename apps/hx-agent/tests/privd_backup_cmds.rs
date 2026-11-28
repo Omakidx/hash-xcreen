@@ -2122,6 +2122,58 @@ async fn the_pool_rule_has_an_exact_boundary_skips_a_resumed_target_and_names_di
     assert!(restore_start(&rig, 2, false).await.is_ok());
 }
 
+async fn idle(rig: &Rig) {
+    rig.until("the restore to end", || {
+        rig.runner.current("main").is_none()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pool_rule_counts_the_larger_of_the_workers_bytes_and_the_desktops_disk_use() {
+    // ipc.md section 36: the worker's `bytes_processed` is untrusted, so privd also reads the
+    // desktop's disk use from Incus and the rule takes the larger.
+    let rig = Rig::ready().await;
+    rig.worker(restore_ok);
+    let discard = || async {
+        cmds::discard_restore(
+            &rig.runner,
+            &mut gw(),
+            pb::DiscardRestoreRequest {
+                desktop_id: "main".into(),
+            },
+        )
+        .await
+    };
+    // The worker reported 0, the disk holds 10 GiB: 10 GiB + the 15 GiB reserve are needed.
+    seed(&rig, &[(1, 100, 0)]);
+    rig.host.set_disk_used(Some(10 * GIB));
+    rig.host.set_pool(Some((100 * GIB, 25 * GIB - 1)));
+    let e = err_of(restore_start(&rig, 1, false).await);
+    assert_eq!(
+        (e.code, e.detail),
+        (ErrorCode::ResourceExhausted, ErrorDetail::Pool)
+    );
+    rig.host.set_pool(Some((100 * GIB, 25 * GIB)));
+    assert!(restore_start(&rig, 1, false).await.is_ok());
+    idle(&rig).await;
+    discard().await.unwrap();
+    // The worker's figure counts when it is the larger one (30 GiB against a 10 GiB disk).
+    seed(&rig, &[(1, 100, 30 * GIB)]);
+    rig.host.set_pool(Some((100 * GIB, 45 * GIB - 1)));
+    assert!(restore_start(&rig, 1, false).await.is_err());
+    rig.host.set_pool(Some((100 * GIB, 45 * GIB)));
+    assert!(restore_start(&rig, 1, false).await.is_ok());
+    idle(&rig).await;
+    discard().await.unwrap();
+    // A disk use that cannot be read leaves the worker's figure alone (0 here: the reserve only).
+    seed(&rig, &[(1, 100, 0)]);
+    rig.host.set_disk_used(None);
+    rig.host.set_pool(Some((100 * GIB, 15 * GIB)));
+    assert!(restore_start(&rig, 1, false).await.is_ok());
+    idle(&rig).await;
+}
+
 // ===== round 2 ===================================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

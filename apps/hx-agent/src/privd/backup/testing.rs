@@ -180,6 +180,7 @@ impl FakeHost {
                         .into_iter()
                         .map(|(k, v)| (k.to_string(), v.to_string()))
                         .collect(),
+                    disk_used_bytes: Some(4 << 30),
                 }),
                 ..HostState::default()
             }),
@@ -263,6 +264,13 @@ impl FakeHost {
     /// Sets `(total, free)` bytes of the pool; `None` is an unreadable pool.
     pub fn set_pool(&self, pool: Option<(u64, u64)>) {
         lock(&self.state).pool = pool;
+    }
+
+    /// Sets the disk use the desktop's facts report (`None`: unknown).
+    pub fn set_disk_used(&self, bytes: Option<u64>) {
+        if let Some(f) = lock(&self.state).facts.as_mut() {
+            f.disk_used_bytes = bytes;
+        }
     }
 
     /// Seeds a helper of `job` (a leftover of a crash).

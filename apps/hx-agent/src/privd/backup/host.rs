@@ -55,6 +55,10 @@ pub struct DesktopFacts {
     /// The instance's configuration (the spec builder drops `volatile.*` and what
     /// `hx_backup::manifest` does not allow).
     pub config: BTreeMap<String, String>,
+    /// The bytes the desktop's root disk uses now (Incus's `disk.root.usage`), `None` when the
+    /// storage driver reports none or the state cannot be read. The quota check estimates a first
+    /// backup from it, and `RestoreStart`'s pool rule counts it (ipc.md sections 6.14 and 29).
+    pub disk_used_bytes: Option<u64>,
 }
 
 /// What a job does with the desktop's files (the host's view of a job kind).
@@ -242,6 +246,14 @@ impl<T: Transport + Clone + 'static> BackupHost for IncusHost<T> {
         {
             config.insert("root.size".into(), size.clone());
         }
+        // Best effort: a state that cannot be read leaves the figure unknown, it never fails the
+        // facts (the manifest does not need it).
+        let disk_used_bytes = self
+            .c()
+            .instance_state(instance)
+            .await
+            .ok()
+            .and_then(|st| st.disk_root_usage_bytes);
         Ok(Some(DesktopFacts {
             recipe: inst
                 .config
@@ -249,6 +261,7 @@ impl<T: Transport + Clone + 'static> BackupHost for IncusHost<T> {
                 .cloned()
                 .unwrap_or_default(),
             config,
+            disk_used_bytes,
         }))
     }
 

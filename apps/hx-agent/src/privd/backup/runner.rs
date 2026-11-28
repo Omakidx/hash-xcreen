@@ -1179,12 +1179,25 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         } else {
             (None, false, None)
         };
+        let instance = format!("{}{desktop}", i.cfg.instance_prefix);
         // A fresh target needs room for what it will hold and the pool's reserve (the larger of
-        // 2 GiB and 15%); a resumed target already has its space.
+        // 2 GiB and 15%); a resumed target already has its space. What it will hold is the larger
+        // of the worker's own `bytes_processed` (untrusted: a compromised worker can report 0) and
+        // the desktop's current disk use, which privd reads from Incus (ipc.md section 36,
+        // accepted risks). An unreadable figure leaves the worker's.
         if kind == JobKind::Restore
             && !reuse_target
-            && let Some(bytes) = recorded_bytes
+            && let Some(recorded) = recorded_bytes
         {
+            let disk_used = i
+                .host
+                .desktop_facts(&instance)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|f| f.disk_used_bytes)
+                .unwrap_or(0);
+            let bytes = recorded.max(disk_used);
             match i.host.pool_space() {
                 Some((total, free))
                     if free
@@ -1193,7 +1206,6 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
                 _ => return Err(StartError::DiskFull),
             }
         }
-        let instance = format!("{}{desktop}", i.cfg.instance_prefix);
         let facts = if kind == JobKind::Backup {
             Some(
                 i.host
