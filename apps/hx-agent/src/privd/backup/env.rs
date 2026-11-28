@@ -88,6 +88,7 @@ impl<T: Transport + Clone + 'static> BackupEnv for DaemonEnv<T> {
         let what = match alert.kind {
             AlertKind::Integrity => "integrity",
             AlertKind::CheckFailed => "check_failed",
+            AlertKind::DriveFull => "drive_full",
         };
         // The hook of 2B (ntfy, webhooks) replaces this line; until then the owner finds it in
         // the audit log and the journal.

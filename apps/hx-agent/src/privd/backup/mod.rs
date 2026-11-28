@@ -237,6 +237,10 @@ pub enum Failure {
     Unavailable,
     /// A bug or a failure of privd's own.
     Internal(String),
+    /// The Drive has too little free space for the backup (ipc.md section 29, "The quota
+    /// check"): nothing was snapshotted or uploaded. A failure of privd's, with no repository
+    /// class and no back-off.
+    QuotaShort,
 }
 
 impl Failure {
@@ -259,6 +263,7 @@ impl Failure {
             Self::TooLarge => "TOO_LARGE",
             Self::Unavailable => "UNAVAILABLE",
             Self::Internal(_) => "INTERNAL",
+            Self::QuotaShort => "QUOTA_SHORT",
         }
     }
 
@@ -379,6 +384,9 @@ pub enum AlertKind {
     /// A `CHECK` failed (not one that was cancelled): the repository may be damaged. Not retried
     /// in a loop and no back-off, a check only reads (ipc.md section 31).
     CheckFailed,
+    /// The Drive has too little free space for a backup (`QUOTA_SHORT`). No back-off: the
+    /// scheduler reschedules and the drive-full prune is part 2B.
+    DriveFull,
 }
 
 /// A boxed future, so that [`BackupEnv`] needs no generic methods.
