@@ -1,0 +1,387 @@
+//! The backup commands through the daemon (ipc.md section 6.14): authorization by phase and role,
+//! the rate limits of the table, the mutating cap, the error mapping of a refused admission over
+//! the daemon's own runner, and a request over the real socket with the watch. The runner's
+//! behaviour with a fake worker is in `privd_backup_cmds.rs`.
+
+use std::time::{Duration, Instant};
+
+use hx_agent::privd::daemon::Ctx;
+use hx_agent::privd::testing::{Harness, RawClient, error_of, request};
+use hx_ipc::privd::pb::{
+    self, ErrorCode, ErrorDetail, Role, frame::Frame as F, request::Command, response::Result as R,
+};
+use prost::Message;
+
+fn me() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+fn ctx(role: Role) -> Ctx {
+    Ctx::new(role)
+}
+
+async fn call(h: &Harness, role: Role, command: Command) -> pb::Response {
+    h.daemon.handle(request(1, command), ctx(role)).await
+}
+
+fn ok(r: pb::Response) -> R {
+    match r.result {
+        Some(R::Error(e)) => panic!("{:?} {:?}: {}", e.code(), e.detail(), e.message),
+        Some(v) => v,
+        None => panic!("empty response"),
+    }
+}
+
+fn err(r: &pb::Response) -> pb::Error {
+    error_of(r)
+        .unwrap_or_else(|| panic!("expected an error, got {r:?}"))
+        .clone()
+}
+
+async fn ready(h: &Harness) {
+    ok(call(h, Role::Admin, Command::BeginSetup(Default::default())).await);
+    ok(call(
+        h,
+        Role::Admin,
+        Command::FinishSetup(pb::FinishSetupRequest { force: Some(true) }),
+    )
+    .await);
+    h.incus
+        .add_desktop("hx-main", "ubuntu-24.04-xfce-basic", "alice", true);
+    h.daemon.register_desktop("main").unwrap();
+    h.daemon.recover_backups().await;
+    assert!(h.daemon.backups().is_recovered());
+}
+
+fn run_cmd() -> Command {
+    Command::BackupRun(pb::BackupRunRequest {
+        desktop_id: "main".into(),
+    })
+}
+
+fn status_cmd(watch_s: u32) -> Command {
+    Command::BackupStatus(pb::BackupStatusRequest {
+        desktop_id: "main".into(),
+        job_id: Default::default(),
+        watch_s,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_phase_gates_the_routine_commands_and_the_reads_answer_for_a_known_desktop_only() {
+    let h = Harness::start(me());
+    // Not set up: class A is `SETUP_WINDOW_CLOSED` for Gateway; Admin is let through to the
+    // command, which finds no such desktop.
+    let r = call(&h, Role::Gateway, run_cmd()).await;
+    let e = err(&r);
+    assert_eq!(
+        (e.code(), e.detail()),
+        (
+            ErrorCode::FailedPrecondition,
+            ErrorDetail::SetupWindowClosed
+        )
+    );
+    let r = call(&h, Role::Admin, run_cmd()).await;
+    assert!(matches!(
+        err(&r).code(),
+        ErrorCode::Unavailable | ErrorCode::NotFound
+    ));
+    // Class R is never gated by the phase, and an unknown desktop is NOT_FOUND.
+    for c in [
+        status_cmd(0),
+        Command::ListBackups(pb::ListBackupsRequest {
+            desktop_id: "main".into(),
+            before_unix: 0,
+            limit: 0,
+        }),
+        Command::RestoreStatus(pb::RestoreStatusRequest {
+            desktop_id: "main".into(),
+            job_id: Default::default(),
+            watch_s: 0,
+        }),
+    ] {
+        let r = call(&h, Role::Gateway, c).await;
+        assert_eq!(err(&r).code(), ErrorCode::NotFound, "{r:?}");
+    }
+    ready(&h).await;
+    // Both roles read an empty status of a desktop that never backed up.
+    for role in [Role::Gateway, Role::Admin] {
+        let R::BackupStatus(s) = ok(call(&h, role, status_cmd(0)).await) else {
+            panic!("not a status")
+        };
+        assert!(s.current.is_none() && s.last.is_empty() && s.backups_recorded == 0);
+        assert!(s.recovery.unwrap().done);
+        let R::ListBackups(l) = ok(call(
+            &h,
+            role,
+            Command::ListBackups(pb::ListBackupsRequest {
+                desktop_id: "main".into(),
+                before_unix: 0,
+                limit: 0,
+            }),
+        )
+        .await) else {
+            panic!("not a list")
+        };
+        assert!(l.entries.is_empty());
+        let R::RestoreStatus(s) = ok(call(
+            &h,
+            role,
+            Command::RestoreStatus(pb::RestoreStatusRequest {
+                desktop_id: "main".into(),
+                job_id: Default::default(),
+                watch_s: 0,
+            }),
+        )
+        .await) else {
+            panic!("not a restore status")
+        };
+        assert_eq!(s.state, pb::RestoreState::None as i32);
+    }
+    // The audit log has the per-request record with the command and the desktop.
+    let lines = h.audit.lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("BackupStatus") && l.contains("main")),
+        "{lines:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_without_backup_credentials_answers_backup_not_configured_and_audits_nothing_of_a_job()
+ {
+    let h = Harness::start(me());
+    ready(&h).await;
+    for role in [Role::Gateway, Role::Admin] {
+        let r = call(&h, role, run_cmd()).await;
+        let e = err(&r);
+        assert_eq!(
+            (e.code(), e.detail(), e.retryable),
+            (
+                ErrorCode::FailedPrecondition,
+                ErrorDetail::BackupNotConfigured,
+                false
+            )
+        );
+    }
+    assert!(
+        !h.audit.lines().iter().any(|l| l.contains("requested:")),
+        "a refused job is not a job"
+    );
+    // The other job-starting commands meet the same refusal in the same place; a restore of a
+    // snapshot that was never recorded is NOT_FOUND before it asks for anything.
+    let r = call(
+        &h,
+        Role::Gateway,
+        Command::VerifyBackup(pb::VerifyBackupRequest {
+            desktop_id: "main".into(),
+            read_data_percent: 0,
+        }),
+    )
+    .await;
+    assert_eq!(err(&r).detail(), ErrorDetail::BackupNotConfigured);
+    let r = call(
+        &h,
+        Role::Gateway,
+        Command::RestoreStart(pb::RestoreStartRequest {
+            desktop_id: "main".into(),
+            snapshot_id: vec![1; 32].into(),
+            drill: false,
+        }),
+    )
+    .await;
+    assert_eq!(err(&r).detail(), ErrorDetail::BackupNotConfigured);
+    // DiscardRestore converges on a desktop with nothing kept.
+    let R::DiscardRestore(d) = ok(call(
+        &h,
+        Role::Gateway,
+        Command::DiscardRestore(pb::DiscardRestoreRequest {
+            desktop_id: "main".into(),
+        }),
+    )
+    .await) else {
+        panic!("not a discard result")
+    };
+    assert!(!d.discarded);
+    // BackupCancel with nothing running is a success.
+    let R::BackupCancel(c) = ok(call(
+        &h,
+        Role::Gateway,
+        Command::BackupCancel(pb::BackupCancelRequest {
+            desktop_id: "main".into(),
+            job_id: Default::default(),
+        }),
+    )
+    .await) else {
+        panic!("not a cancel result")
+    };
+    assert!(!c.cancelled);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rate_limits_of_the_table_apply_per_role_and_desktop() {
+    // BackupRun: 12 an hour. Every call is admitted and refused by the command itself (no
+    // credentials), so what changes at the 13th is the code.
+    let h = Harness::start(me());
+    ready(&h).await;
+    for i in 0..12 {
+        let r = call(&h, Role::Admin, run_cmd()).await;
+        assert_eq!(
+            err(&r).detail(),
+            ErrorDetail::BackupNotConfigured,
+            "call {i}"
+        );
+    }
+    let e = err(&call(&h, Role::Admin, run_cmd()).await);
+    assert_eq!(e.code(), ErrorCode::ResourceExhausted);
+    assert!(e.retry_after_ms > 0 && e.retryable);
+    // Another role has its own bucket; the hour passing frees the first.
+    let e = err(&call(&h, Role::Gateway, run_cmd()).await);
+    assert_eq!(e.detail(), ErrorDetail::BackupNotConfigured);
+    h.clock.advance_secs(3_601);
+    let e = err(&call(&h, Role::Admin, run_cmd()).await);
+    assert_eq!(e.detail(), ErrorDetail::BackupNotConfigured);
+
+    // VerifyBackup: 4 a day. PruneBackups: 6 a day. RestoreStart and DiscardRestore: 6 an hour.
+    let h = Harness::start(me());
+    ready(&h).await;
+    let verify = || {
+        Command::VerifyBackup(pb::VerifyBackupRequest {
+            desktop_id: "main".into(),
+            read_data_percent: 5,
+        })
+    };
+    for _ in 0..4 {
+        assert_eq!(
+            err(&call(&h, Role::Admin, verify()).await).detail(),
+            ErrorDetail::BackupNotConfigured
+        );
+    }
+    assert_eq!(
+        err(&call(&h, Role::Admin, verify()).await).code(),
+        ErrorCode::ResourceExhausted
+    );
+    let prune = || {
+        Command::PruneBackups(pb::PruneBackupsRequest {
+            desktop_id: "main".into(),
+            retention: pb::RetentionPreset::Every12h as i32,
+        })
+    };
+    for _ in 0..6 {
+        assert_eq!(
+            err(&call(&h, Role::Admin, prune()).await).detail(),
+            ErrorDetail::BackupNotConfigured
+        );
+    }
+    assert_eq!(
+        err(&call(&h, Role::Admin, prune()).await).code(),
+        ErrorCode::ResourceExhausted
+    );
+    let discard = || {
+        Command::DiscardRestore(pb::DiscardRestoreRequest {
+            desktop_id: "main".into(),
+        })
+    };
+    for _ in 0..6 {
+        ok(call(&h, Role::Admin, discard()).await);
+    }
+    assert_eq!(
+        err(&call(&h, Role::Admin, discard()).await).code(),
+        ErrorCode::ResourceExhausted
+    );
+    let restore = || {
+        Command::RestoreStart(pb::RestoreStartRequest {
+            desktop_id: "main".into(),
+            snapshot_id: vec![1; 32].into(),
+            drill: true,
+        })
+    };
+    for _ in 0..6 {
+        assert_eq!(
+            err(&call(&h, Role::Admin, restore()).await).detail(),
+            ErrorDetail::BackupNotConfigured
+        );
+    }
+    assert_eq!(
+        err(&call(&h, Role::Admin, restore()).await).code(),
+        ErrorCode::ResourceExhausted
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_commands_count_toward_the_thirty_a_minute_of_gateway_and_the_reads_do_not() {
+    let h = Harness::start(me());
+    ready(&h).await;
+    // 30 BackupCancel (class A, no rate rule of its own) fill the Gateway's minute.
+    let cancel = || {
+        Command::BackupCancel(pb::BackupCancelRequest {
+            desktop_id: "main".into(),
+            job_id: Default::default(),
+        })
+    };
+    for _ in 0..30 {
+        ok(call(&h, Role::Gateway, cancel()).await);
+    }
+    let e = err(&call(&h, Role::Gateway, cancel()).await);
+    assert_eq!(e.code(), ErrorCode::ResourceExhausted);
+    assert!(e.message.contains("per minute"), "{}", e.message);
+    // Reads do not count (they have their 20 a second), and Admin is exempt from the cap.
+    ok(call(&h, Role::Gateway, status_cmd(0)).await);
+    for _ in 0..40 {
+        ok(call(&h, Role::Admin, cancel()).await);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn over_the_socket_a_watch_with_no_job_answers_at_once_and_the_bounds_are_enforced() {
+    let h = Harness::start(me());
+    ready(&h).await;
+    let mut c: RawClient = h.connect();
+    let ack = c.hello();
+    assert_eq!(ack.role(), Role::Gateway);
+    // A watch of 600 s with nothing to watch returns at once.
+    let started = Instant::now();
+    let r = c.call(status_cmd(600), &[]);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let R::BackupStatus(s) = ok(r) else {
+        panic!("not a status")
+    };
+    assert!(!s.watch_ended_by_time);
+    // 601 seconds never reaches the command: the bound is the server's (sent as raw bytes,
+    // because the client-side codec refuses to encode it).
+    let bad = pb::Frame {
+        frame: Some(F::Request(pb::Request {
+            request_id: 99,
+            deadline_ms: 0,
+            secret_slots: vec![],
+            command: Some(status_cmd(601)),
+        })),
+    };
+    let body = bad.encode_to_vec();
+    let mut raw = ((body.len() + 1) as u32).to_le_bytes().to_vec();
+    raw.push(1);
+    raw.extend_from_slice(&body);
+    c.send_raw(&raw);
+    let r = c.wait_response(99);
+    assert_eq!(err(&r).code(), ErrorCode::InvalidArgument);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_five_commands_that_stay_reserved_still_answer_unimplemented() {
+    let h = Harness::start(me());
+    ready(&h).await;
+    for c in [
+        Command::SetBackupSchedule(Default::default()),
+        Command::SetBackupCredentials(Default::default()),
+        Command::RestoreConfirm(Default::default()),
+        Command::GenerateRecoveryKey(Default::default()),
+        Command::BeginSecretUpload(pb::BeginSecretUploadRequest {
+            kind: pb::SecretKind::DriveToken as i32,
+            desktop_id: "main".into(),
+        }),
+    ] {
+        let r = call(&h, Role::Gateway, c).await;
+        assert_eq!(err(&r).code(), ErrorCode::Unimplemented, "{r:?}");
+    }
+}

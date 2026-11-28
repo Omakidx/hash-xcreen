@@ -75,6 +75,7 @@ pub struct RateRule {
 
 const MIN: u64 = 60_000;
 const HOUR: u64 = 3_600_000;
+const DAY: u64 = 24 * HOUR;
 
 /// The command-specific limit of ipc.md 6 and 8, if the command has one. `PepperEnrol` and the
 /// failure caps of `PepperVerify` are not here: they are persisted budgets (`limiter`).
@@ -103,6 +104,11 @@ pub fn rate_rule(cmd: &Command) -> Option<RateRule> {
         Command::RestartSession(_) => r(HOUR, 6, true),
         Command::CheckUpdate(_) => r(HOUR, 6, false),
         Command::RecordEvent(_) => r(HOUR, 60, false),
+        // ipc.md 6.14: per role and desktop.
+        Command::BackupRun(_) => r(HOUR, 12, true),
+        Command::VerifyBackup(_) => r(DAY, 4, true),
+        Command::PruneBackups(_) => r(DAY, 6, true),
+        Command::RestoreStart(_) | Command::DiscardRestore(_) => r(HOUR, 6, true),
         _ => None,
     }
 }
@@ -142,6 +148,15 @@ pub fn desktop_of(cmd: &Command) -> Option<&str> {
         Command::RestartSession(r) => &r.desktop_id,
         Command::DestroyDesktop(r) => &r.desktop_id,
         Command::BeginSecretUpload(r) => &r.desktop_id,
+        Command::BackupRun(r) => &r.desktop_id,
+        Command::BackupCancel(r) => &r.desktop_id,
+        Command::BackupStatus(r) => &r.desktop_id,
+        Command::ListBackups(r) => &r.desktop_id,
+        Command::VerifyBackup(r) => &r.desktop_id,
+        Command::PruneBackups(r) => &r.desktop_id,
+        Command::RestoreStart(r) => &r.desktop_id,
+        Command::RestoreStatus(r) => &r.desktop_id,
+        Command::DiscardRestore(r) => &r.desktop_id,
         _ => return None,
     })
 }

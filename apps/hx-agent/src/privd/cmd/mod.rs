@@ -6,6 +6,7 @@
 //! constants and privd's own state, never from the request (ipc.md 7 rules 1 to 4).
 
 pub mod admin;
+pub mod backup;
 pub mod blockdev;
 pub mod common;
 pub mod create;
