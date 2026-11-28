@@ -521,7 +521,7 @@ async fn only_a_backup_asks_for_the_quota() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn privd_never_has_more_than_two_requests_of_its_own_outstanding() {
+async fn the_quota_and_the_rate_are_outstanding_together_and_a_changed_rate_waits_for_the_answer() {
     let rig = Rig::ready().await;
     {
         let mut k = rig.drive.knobs.lock().unwrap();
@@ -537,7 +537,9 @@ async fn privd_never_has_more_than_two_requests_of_its_own_outstanding() {
         rig.drive.quotas() == 1 && rig.drive.rates() == vec![DEFAULT_CAP]
     })
     .await;
-    // The wanted rate changes meanwhile: a third request is not sent.
+    // The wanted rate changes meanwhile: it waits for the answer to the one outstanding
+    // (`rate_inflight`), so no third request is sent. (`MAX_OWN_REQUESTS` is a second guard that
+    // this construction never reaches; what is checked here is the observable bound of 2.)
     rig.runner
         .upload()
         .add_sample(rig.env.as_ref(), 640 * MIB, 60_000);

@@ -125,6 +125,9 @@ pub struct UploadPolicy {
     dirs: BackupDirs,
     mono: Arc<dyn Monotonic>,
     state: Mutex<PolicyState>,
+    /// Serialises the average and the write of `uplink.json` (as `history_io` does for the
+    /// history): two samples cannot interleave their stores on the one temporary file.
+    store_io: Mutex<()>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -151,6 +154,7 @@ impl UploadPolicy {
                 estimate,
                 ..PolicyState::default()
             }),
+            store_io: Mutex::new(()),
         }
     }
 
@@ -191,8 +195,12 @@ impl UploadPolicy {
     /// to the audit log when the cap changed.
     pub fn set_presence(&self, env: &dyn BackupEnv, desktop: &str, active: bool) -> u64 {
         let now = self.now();
-        let (rate, notice) = {
+        let (rate, notices) = {
             let mut st = lock(&self.state);
+            // What the clock changed since the last notice (the expiry, the lift) is written
+            // first, so that every change of the cap has its notice with no job running.
+            let before = Self::wanted_in(&st, desktop, now);
+            let clock_notice = Self::notice_in(&mut st, desktop, before);
             let p = st.presence.entry(desktop.to_string()).or_default();
             if active {
                 p.last_true = Some(now);
@@ -201,9 +209,10 @@ impl UploadPolicy {
                 p.left_at = Some(now);
             }
             let rate = Self::wanted_in(&st, desktop, now);
-            (rate, Self::notice_in(&mut st, desktop, rate))
+            let notices = [clock_notice, Self::notice_in(&mut st, desktop, rate)];
+            (rate, notices)
         };
-        if let Some(n) = notice {
+        for n in notices.into_iter().flatten() {
             env.audit(&n);
         }
         rate
@@ -236,13 +245,6 @@ impl UploadPolicy {
         st.noticed.remove(desktop);
     }
 
-    /// Forgets every desktop's presence (an uninstall).
-    pub fn forget_all(&self) {
-        let mut st = lock(&self.state);
-        st.presence.clear();
-        st.noticed.clear();
-    }
-
     /// Folds a sample (`bytes` committed over `busy_ms` uncapped) into the estimate and writes
     /// `uplink.json`. A sample under the thresholds of ipc.md section 29 is refused (`false`).
     pub fn add_sample(&self, env: &dyn BackupEnv, bytes: u64, busy_ms: u64) -> bool {
@@ -252,8 +254,13 @@ impl UploadPolicy {
         // bytes a second, in u128 so that a hostile figure cannot overflow.
         let sample =
             u64::try_from(u128::from(bytes) * 1000 / u128::from(busy_ms)).unwrap_or(MAX_ESTIMATE);
+        // Held across the average and the write.
+        let _io = lock(&self.store_io);
         let new = {
             let mut st = lock(&self.state);
+            // One sample counts as no less than a quarter of the old estimate: a stretch of slow
+            // uploading cannot cancel the history (ipc.md section 29).
+            let sample = st.estimate.map_or(sample, |old| sample.max(old / 4));
             let new = ewma(st.estimate, sample);
             st.estimate = Some(new);
             new
@@ -283,11 +290,21 @@ impl UploadPolicy {
 fn read_estimate(dirs: &BackupDirs) -> Result<Option<u64>, String> {
     use std::io::Read;
     let path: PathBuf = dirs.uplink_path();
-    let f = match std::fs::File::open(&path) {
+    // No-follow and non-blocking, and regular files only: a FIFO or a link planted there cannot
+    // block privd's start.
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
+    if !f.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("it is not a regular file".into());
+    }
     // Never read more than the bound, whatever the file claims to be.
     let mut buf = Vec::new();
     f.take(MAX_FILE + 1)
@@ -307,22 +324,38 @@ fn read_estimate(dirs: &BackupDirs) -> Result<Option<u64>, String> {
     Ok(Some(rec.bytes_per_s.min(MAX_ESTIMATE)))
 }
 
+/// The smallest upload the meter looks at: 1 MiB. Smaller ones are ignored entirely (they do not
+/// start or extend a busy period and add no bytes), so a worker cannot dilute the measurement
+/// with tiny writes.
+pub const METER_MIN_UPLOAD: u64 = 1 << 20;
+
+#[derive(Debug, Clone, Copy)]
+struct Busy {
+    size: u64,
+    /// A cap, a failure or a pause was met while it was busy: it is never counted.
+    spoiled: bool,
+    /// It became busy after the current run began: its bytes count.
+    counted: bool,
+}
+
 /// Measures the uplink from the uploads one job session relays (ipc.md section 29, "The uplink
 /// estimate").
 ///
-/// An upload is *busy* from the moment privd forwards its `END` (the Drive helper holds an
-/// upload whole until then and sends it afterwards, so the worker's own pace never counts) until
-/// the helper answers. A **run** is a stretch with at least one upload busy and the rate uncapped
-/// all the way: it starts when the first upload becomes busy and ends when none is. Any moment
-/// with a cap (wanted or delivered) or any failed upload spoils the run and the uploads that were
-/// busy in it. At the end of a run, and every [`SAMPLE_EVERY_MS`] of a long one, its committed
-/// bytes and its time go into an accumulator; a sample is handed to the policy when the
+/// An upload of at least [`METER_MIN_UPLOAD`] is *busy* from the moment privd forwards its `END`
+/// (the Drive helper holds an upload whole until then and sends it afterwards, so the worker's
+/// own pace never counts) until the helper answers. A **run** is a stretch in which no spoiled
+/// upload is in flight and the rate is uncapped; it starts when the first upload that will be
+/// counted becomes busy, and an upload counts only if it became busy after the run began. A cap
+/// wanted or delivered, a failed upload and a pause or retry of the helper **spoil** the uploads
+/// busy then, and only those: the run ends, and a new one starts once every spoiled upload has
+/// finished (the uploads that become busy after that count), however long the worker keeps
+/// uploads in flight. At the end of a run, and every [`SAMPLE_EVERY_MS`] of a long one, its
+/// committed bytes and its time go into an accumulator; a sample is handed to the policy when the
 /// accumulator holds [`SAMPLE_MIN_BYTES`] and [`SAMPLE_MIN_MS`] and [`SAMPLE_EVERY_MS`] of busy
 /// time have passed, and at the end of the job.
 #[derive(Debug, Default)]
 pub struct UplinkMeter {
-    /// Busy uploads by Drive request id: `(size, spoiled)`.
-    busy: BTreeMap<u64, (u64, bool)>,
+    busy: BTreeMap<u64, Busy>,
     /// The start of the current run and the bytes committed in it.
     run: Option<(u64, u64)>,
     acc_bytes: u64,
@@ -335,38 +368,71 @@ impl UplinkMeter {
         Self::default()
     }
 
+    fn spoiled_in_flight(&self) -> bool {
+        self.busy.values().any(|b| b.spoiled)
+    }
+
     /// An upload became busy (its `END` was forwarded) at `now`; `capped` says whether the rate is
     /// capped or about to be.
     pub fn upload_started(&mut self, id: u64, size: u64, now: u64, capped: bool) {
+        if size < METER_MIN_UPLOAD {
+            return;
+        }
         if capped {
             self.spoil();
+            self.busy.insert(
+                id,
+                Busy {
+                    size,
+                    spoiled: true,
+                    counted: false,
+                },
+            );
+            return;
         }
-        // A run begins only when nothing is busy, so every busy upload belongs to it.
-        if self.busy.is_empty() {
-            self.run = (!capped).then_some((now, 0));
+        if self.run.is_none() && !self.spoiled_in_flight() {
+            self.run = Some((now, 0));
         }
-        self.busy.insert(id, (size, capped || self.run.is_none()));
+        let counted = self.run.is_some();
+        self.busy.insert(
+            id,
+            Busy {
+                size,
+                spoiled: false,
+                counted,
+            },
+        );
     }
 
-    /// The cap was seen on (wanted or delivered): the run and the uploads busy in it are spoiled.
+    /// A cap was seen on, or the helper paused or retried: the run and the uploads busy now are
+    /// spoiled. Uploads that become busy later are not.
     pub fn spoil(&mut self) {
         self.run = None;
-        for (_, spoiled) in self.busy.values_mut() {
-            *spoiled = true;
+        for b in self.busy.values_mut() {
+            b.spoiled = true;
+            b.counted = false;
         }
     }
 
     /// An upload was committed (`ok`) or failed at `now`. Returns a sample to fold into the
     /// estimate when one is due.
     pub fn upload_finished(&mut self, id: u64, ok: bool, now: u64) -> Option<(u64, u64)> {
-        let (size, spoiled) = self.busy.remove(&id)?;
+        // One that was never busy (under the floor, or answered before its END) is not ours.
+        let b = self.busy.remove(&id)?;
         if !ok {
             self.spoil();
-        } else if !spoiled && let Some((_, bytes)) = &mut self.run {
-            *bytes = bytes.saturating_add(size);
+        } else if b.counted
+            && !b.spoiled
+            && let Some((_, bytes)) = &mut self.run
+        {
+            *bytes = bytes.saturating_add(b.size);
         }
         if self.busy.is_empty() {
             self.close_run(now);
+        } else if self.run.is_none() && !self.spoiled_in_flight() {
+            // The last spoiled upload is done: a run begins now, and the uploads still busy
+            // (which began before it) are not counted.
+            self.run = Some((now, 0));
         } else {
             self.cut_if_long(now);
         }
@@ -386,9 +452,9 @@ impl UplinkMeter {
         }
     }
 
-    /// Cuts a run that has lasted [`SAMPLE_EVERY_MS`] at a point where bytes were just
-    /// committed: the bytes so far over the time so far, and a new run starts at once (the
-    /// uploads still busy go on into it).
+    /// Cuts a run that has lasted [`SAMPLE_EVERY_MS`] at a point where bytes were committed: the
+    /// bytes so far over the time so far, and a new run starts at once (the uploads still busy go
+    /// on into it).
     fn cut_if_long(&mut self, now: u64) {
         if let Some((start, bytes)) = self.run
             && now.saturating_sub(start) >= SAMPLE_EVERY_MS
@@ -405,24 +471,25 @@ impl UplinkMeter {
             && self.acc_bytes >= SAMPLE_MIN_BYTES
             && self.acc_ms >= SAMPLE_MIN_MS
         {
-            return self.take();
+            let s = (self.acc_bytes, self.acc_ms);
+            self.acc_bytes = 0;
+            self.acc_ms = 0;
+            return Some(s);
         }
         None
     }
 
-    fn take(&mut self) -> Option<(u64, u64)> {
-        let s = (self.acc_bytes, self.acc_ms);
-        self.acc_bytes = 0;
-        self.acc_ms = 0;
-        Some(s)
-    }
-
     /// The end of the job: what has accumulated, if it is enough. The accumulator is dropped
-    /// either way (a sample never outlives its job).
+    /// either way (a sample never outlives its job). Uploads still busy are dropped with their
+    /// time: a run that is still open is discarded, not closed (its time would count without the
+    /// bytes of the uploads that did not finish).
     pub fn finish(&mut self, now: u64) -> Option<(u64, u64)> {
-        // Uploads still busy at the end are not counted.
-        self.busy.clear();
-        self.close_run(now);
+        if self.busy.is_empty() {
+            self.close_run(now);
+        } else {
+            self.run = None;
+            self.busy.clear();
+        }
         let s = (self.acc_bytes, self.acc_ms);
         self.acc_bytes = 0;
         self.acc_ms = 0;
@@ -505,5 +572,81 @@ mod tests {
         }
         let (bytes, ms) = got.expect("a sample within 400 s of continuous uploading");
         assert!(ms >= SAMPLE_EVERY_MS && bytes >= SAMPLE_MIN_BYTES);
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn uploads_under_a_mebibyte_are_ignored_entirely() {
+        let mut m = UplinkMeter::new();
+        // Hours of tiny serial writes neither start a run nor add bytes or time ...
+        for k in 0..2000u64 {
+            m.upload_started(k + 10, MIB - 1, k * 5_000, false);
+            assert_eq!(m.upload_finished(k + 10, true, k * 5_000 + 4_000), None);
+        }
+        // ... so one pack afterwards is measured over its own time only.
+        let t = 3 * 3_600_000;
+        m.upload_started(5_000, 65 * MIB, t, false);
+        assert_eq!(m.upload_finished(5_000, true, t + 61_000), None);
+        assert_eq!(m.finish(t + 61_000), Some((65 * MIB, 61_000)));
+        // A tiny write that fails does not spoil anything either.
+        let mut m = UplinkMeter::new();
+        m.upload_started(2, 65 * MIB, 0, false);
+        m.upload_started(3, 100, 10, false);
+        m.upload_finished(3, false, 20);
+        m.upload_finished(2, true, 61_000);
+        assert_eq!(m.finish(61_000), Some((65 * MIB, 61_000)));
+    }
+
+    #[test]
+    fn overlapping_uploads_are_measured_again_after_a_cap_lift() {
+        let mut m = UplinkMeter::new();
+        // `a` is spoiled by a cap; `b` starts (uncapped) while `a` is still in flight and
+        // `c` after a cap was lifted and `a` finished.
+        m.upload_started(2, 40 * MIB, 0, true);
+        m.upload_started(3, 40 * MIB, 10_000, false);
+        // `a` finishes: the spoiled set is empty, a run begins now; `b` began before it.
+        assert_eq!(m.upload_finished(2, true, 20_000), None);
+        m.upload_started(4, 70 * MIB, 25_000, false);
+        assert_eq!(m.upload_finished(3, true, 50_000), None);
+        assert_eq!(m.upload_finished(4, true, 90_000), None);
+        // Only `c`, over the 70 s since the run began.
+        assert_eq!(m.finish(90_000), Some((70 * MIB, 70_000)));
+    }
+
+    #[test]
+    fn overlapping_uploads_are_measured_again_after_a_failed_write() {
+        let mut m = UplinkMeter::new();
+        m.upload_started(2, 40 * MIB, 0, false);
+        m.upload_started(3, 40 * MIB, 0, false);
+        // One fails: both are spoiled, and neither counts.
+        assert_eq!(m.upload_finished(2, false, 5_000), None);
+        m.upload_started(4, 40 * MIB, 6_000, false);
+        assert_eq!(m.upload_finished(3, true, 30_000), None);
+        // `d` started while a spoiled upload was in flight (not counted); `e` after it finished.
+        m.upload_started(5, 70 * MIB, 31_000, false);
+        assert_eq!(m.upload_finished(4, true, 50_000), None);
+        assert_eq!(m.upload_finished(5, true, 100_000), None);
+        assert_eq!(m.finish(100_000), Some((70 * MIB, 70_000)));
+        // A pause or retry of the helper spoils the busy uploads the same way.
+        let mut m = UplinkMeter::new();
+        m.upload_started(2, 65 * MIB, 0, false);
+        m.spoil();
+        m.upload_finished(2, true, 70_000);
+        assert_eq!(m.finish(70_000), None);
+    }
+
+    #[test]
+    fn the_end_of_a_job_drops_the_time_of_uploads_that_did_not_finish() {
+        let mut m = UplinkMeter::new();
+        m.upload_started(2, 65 * MIB, 0, false);
+        m.upload_finished(2, true, 61_000);
+        m.upload_started(3, 65 * MIB, 61_000, false);
+        // Fatal failure with `c` still busy: its run is discarded, not closed.
+        let mut dropped = UplinkMeter::new();
+        dropped.upload_started(3, 65 * MIB, 0, false);
+        assert_eq!(dropped.finish(3_600_000), None);
+        // What had completed before is kept (this meter closed its first run).
+        assert_eq!(m.finish(200_000), Some((65 * MIB, 61_000)));
     }
 }

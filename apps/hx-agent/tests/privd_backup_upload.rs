@@ -456,3 +456,136 @@ async fn an_upload_that_was_capped_is_not_measured() {
     assert!(rig.outcome(&h).await.result.is_ok(), "{}", rig.audit());
     assert_eq!(rig.runner.upload().estimate(), None);
 }
+
+// ----- review round 1 ------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cap_changes_the_clock_makes_are_audited_with_no_job_running() {
+    let rig = Rig::ready().await;
+    assert_eq!(rig.runner.set_client_presence("main", true), DEFAULT_CAP);
+    // No refresh: the presence expires after 15 minutes and the cap lifts a minute later. Nobody
+    // asks and no job runs; the next command writes the transitions that the clock implies.
+    rig.mono.advance_secs(15 * 60 + 61);
+    assert_eq!(rig.runner.upload_status("main").cap_bps, 0);
+    assert_eq!(rig.runner.set_client_presence("main", false), 0);
+    let a = rig.audit();
+    let set = a.find("upload cap set to 524288").expect(&a);
+    let lifted = a.find("upload cap lifted").expect(&a);
+    assert!(set < lifted, "{a}");
+    assert_eq!(a.matches("upload cap lifted").count(), 1, "{a}");
+    // A new client: one more notice for the new cap, none for the repeated command.
+    rig.runner.set_client_presence("main", true);
+    rig.runner.set_client_presence("main", true);
+    assert_eq!(rig.audit().matches("upload cap set to 524288").count(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_slow_sample_cannot_cancel_the_history_and_concurrent_samples_leave_a_good_file() {
+    let rig = Rig::ready().await;
+    let up = rig.runner.upload().clone();
+    let env = rig.env.as_ref();
+    up.add_sample(env, 6400 * MIB, 60_000); // 106 MiB/s
+    let old = up.estimate().unwrap();
+    // 64 MiB in an hour is 18 KiB/s: it counts as no less than a quarter of the old figure.
+    up.add_sample(env, SAMPLE_MIN_BYTES, 3_600_000);
+    let after = up.estimate().unwrap();
+    assert_eq!(after, (old + old / 4) / 2);
+    // Concurrent samples: stores never interleave on the temporary file.
+    let handles: Vec<_> = (0..8)
+        .map(|t| {
+            let (up, env) = (up.clone(), rig.env.clone());
+            std::thread::spawn(move || {
+                for k in 0..40u64 {
+                    up.add_sample(env.as_ref(), (64 + t + k) * MIB, 60_000);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert!(
+        !rig.audit().contains("cannot be written"),
+        "{}",
+        rig.audit()
+    );
+    let v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dirs(&rig).uplink_path()).unwrap()).unwrap();
+    assert_eq!(v["bytes_per_s"], up.estimate().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fifo_a_link_or_a_directory_at_uplink_json_is_no_estimate_and_never_blocks() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let rig = Rig::raw();
+    let path = dirs(&rig).uplink_path();
+    dirs(&rig).ensure_root().unwrap();
+    let load = || UploadPolicy::load(dirs(&rig), rig.mono.clone(), rig.env.as_ref()).estimate();
+    // A FIFO with no writer would block an ordinary open for ever.
+    let c = CString::new(path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    assert_eq!(load(), None);
+    std::fs::remove_file(&path).unwrap();
+    // A link to a good file is not followed.
+    let good = rig.dir.path().join("good.json");
+    std::fs::write(
+        &good,
+        br#"{"format":1,"bytes_per_s":1000,"updated_unix":1}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&good, &path).unwrap();
+    assert_eq!(load(), None);
+    std::fs::remove_file(&path).unwrap();
+    // A directory.
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(load(), None);
+    assert!(rig.audit().matches("uplink.json cannot be used").count() >= 3);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(
+        &path,
+        br#"{"format":1,"bytes_per_s":1000,"updated_unix":1}"#,
+    )
+    .unwrap();
+    assert_eq!(load(), Some(1000));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daily_limit_pause_or_a_retry_during_an_upload_spoils_its_measurement() {
+    for kind in [pb::EventKind::PausedDailyLimit, pb::EventKind::Retrying] {
+        let rig = Rig::ready().await;
+        rig.drive.knobs.lock().unwrap().hold_writes = true;
+        rig.worker(pack_worker(Arc::new(body(65 * MIB as usize, 11))));
+        let h = rig.runner.start(rig.backup_request()).await.unwrap();
+        upload_is_in(&rig).await;
+        rig.advance(30_000, 5_000).await;
+        rig.drive
+            .cmd
+            .send(DriveCmd::Event(pb::Event {
+                kind: kind as i32,
+                until_ms: 0,
+                error_class: 0,
+            }))
+            .unwrap();
+        // The loop has seen it (a pause shows in the status; a retry is seen by the next frame).
+        if kind == pb::EventKind::PausedDailyLimit {
+            rig.until("the pause", || h.status().paused_until_ms.is_some())
+                .await;
+            rig.drive
+                .cmd
+                .send(DriveCmd::Event(pb::Event {
+                    kind: pb::EventKind::Resumed as i32,
+                    until_ms: 0,
+                    error_class: 0,
+                }))
+                .unwrap();
+            rig.until("the resume", || h.status().paused_until_ms.is_none())
+                .await;
+        }
+        rig.advance(31_000, 5_000).await;
+        rig.drive.knobs.lock().unwrap().hold_writes = false;
+        rig.drive.cmd.send(DriveCmd::ReleaseWrites).unwrap();
+        assert!(rig.outcome(&h).await.result.is_ok(), "{}", rig.audit());
+        assert_eq!(rig.runner.upload().estimate(), None, "{kind:?}");
+    }
+}

@@ -1451,6 +1451,8 @@ impl<E: BackupEnv> Session<E> {
         let day = 26 * 60 * 60 * 1000;
         match pb::EventKind::try_from(e.kind).unwrap_or(pb::EventKind::Unspecified) {
             pb::EventKind::PausedDailyLimit => {
+                // Time at the daily-limit gate is not time spent uploading.
+                self.meter.spoil();
                 let until = if e.until_ms == 0 {
                     unix_ms + 60 * 60 * 1000
                 } else {
@@ -1459,6 +1461,10 @@ impl<E: BackupEnv> Session<E> {
                 let wait = until.saturating_sub(unix_ms);
                 self.pause_end_mono = Some(now + wait);
                 self.reporter.paused(Some(until));
+            }
+            pb::EventKind::Retrying => {
+                // A retry's delay is not uplink time either.
+                self.meter.spoil();
             }
             pb::EventKind::Resumed => {
                 self.pause_end_mono = None;
