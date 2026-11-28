@@ -14,8 +14,12 @@ use tokio::net::UnixStream;
 
 use super::error::IncusError;
 
-/// Largest response body accepted (exec output files and image metadata stay far below this).
-pub const MAX_BODY: usize = 32 * 1024 * 1024;
+/// Largest response body accepted when a request sets no `max_response`: 4 MiB, for the JSON
+/// answers of the API (the largest realistic one, `GET /1.0/instances?recursion=1`, is a few KiB per
+/// instance). A parsed listing costs about nine times its body in memory and the daemon serves 8
+/// requests at once, so this bounds privd's memory (docs/ipc.md section 36, decision 24). A call
+/// that reads a file sets its own `max_response`.
+pub const MAX_BODY: usize = 4 * 1024 * 1024;
 
 /// One HTTP request to the daemon.
 ///

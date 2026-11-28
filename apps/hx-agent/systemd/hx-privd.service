@@ -42,6 +42,12 @@ UMask=0077
 # otherwise), and a crash must not write a core file.
 LimitMEMLOCK=infinity
 LimitCORE=0
+# A cap for a process that locks all its memory (docs/ipc.md section 36, decision 24): the measured
+# peak (284 MiB) plus 192 MiB for the tools privd runs, doubled and rounded up: 1 GiB. There is
+# deliberately no MemoryHigh (locked pages cannot be reclaimed, a soft limit would only throttle) and no
+# MemorySwapMax (mlockall already prevents swap). Do not lower it without repeating the measurement
+# (apps/hx-agent/src/privd/README.md, "Measuring privd's memory").
+MemoryMax=1G
 
 # The verifier pepper (docs/ipc.md 5.3) is a systemd credential, sealed to the TPM where there is
 # one and to the host key otherwise; systemd decrypts it into this unit's credential directory. The
