@@ -386,3 +386,35 @@ fn debug_never_prints_a_pin_or_a_password() {
         assert!(!text.contains("52, 56") && !text.contains("[99"), "{text}");
     }
 }
+
+#[test]
+fn the_backup_attention_values_are_8_and_9_and_a_receiver_skips_values_it_does_not_know() {
+    assert_eq!(pb::ServerAttention::DriveReconnect as i32, 8);
+    assert_eq!(pb::ServerAttention::BackupTakenOver as i32, 9);
+    // A later server may add values: the list still validates and round-trips, and the typed
+    // accessor of a receiver that does not know a value skips it.
+    let o = pb::ServerOverview {
+        host_attention: vec![pb::ServerAttention::PinLocked as i32, 8, 9, 42],
+        desktop: Some(pb::ServerDesktop {
+            needs_attention: vec![9, 77],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let x = m(1, B::Overview(o.clone()));
+    roundtrips(&x);
+    x.validate().unwrap();
+    let known: Vec<_> = o.host_attention().collect();
+    assert_eq!(
+        known,
+        vec![
+            pb::ServerAttention::PinLocked,
+            pb::ServerAttention::DriveReconnect,
+            pb::ServerAttention::BackupTakenOver
+        ]
+    );
+    assert_eq!(
+        o.desktop.unwrap().needs_attention().collect::<Vec<_>>(),
+        vec![pb::ServerAttention::BackupTakenOver]
+    );
+}

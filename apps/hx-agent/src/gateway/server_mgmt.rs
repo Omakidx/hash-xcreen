@@ -225,9 +225,11 @@ fn desktop_state(d: &privd_pb::Desktop) -> pb::ServerDesktopState {
 }
 
 fn attention(list: &[i32]) -> Vec<i32> {
-    // privd's `NeedsAttention` and the wire's `ServerAttention` share their numbering.
+    // privd's `NeedsAttention` and the wire's `ServerAttention` share their numbering (1 to 7
+    // since 1.3, `DRIVE_RECONNECT` 8 and `BACKUP_TAKEN_OVER` 9 with ipc.md v0.9). A value this
+    // build does not know is dropped; an older app ignores a value it does not know.
     list.iter()
-        .filter(|a| (1..=7).contains(*a))
+        .filter(|a| (1..=9).contains(*a))
         .take(hx_proto::channel::MAX_SERVER_ATTENTION)
         .copied()
         .collect()
@@ -738,6 +740,21 @@ impl ServerMgmtService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attention_forwards_the_values_one_to_nine_and_no_others() {
+        // 0 is unspecified; 8 and 9 are `DRIVE_RECONNECT` and `BACKUP_TAKEN_OVER` (ipc.md v0.9);
+        // anything above is a value this build does not know and is never forwarded.
+        assert_eq!(attention(&[0, 1, 7, 8, 9, 10, 99, -1]), vec![1, 7, 8, 9]);
+        assert!(attention(&[]).is_empty());
+        // The wire's limit of 8 entries still holds.
+        let all: Vec<i32> = (1..=9).collect();
+        assert_eq!(
+            attention(&all).len(),
+            hx_proto::channel::MAX_SERVER_ATTENTION
+        );
+        assert_eq!(attention(&[9, 8]), vec![9, 8]);
+    }
 
     #[test]
     fn version_syntax_follows_the_update_rule() {
