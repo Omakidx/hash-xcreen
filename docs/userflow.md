@@ -186,6 +186,7 @@ Rows about backups and Drive are *Phase 2* and hidden in the Phase 1 app.
 |---|---|
 | Backup failed | Red badge on the server card and a desktop notification; details and **Retry** in Backups |
 | Google Drive disconnected | "Action needed: reconnect Google Drive" with a **Reconnect** button |
+| Backup used by another server | "This backup is now used by another server"; scheduled backups stop until the user takes the backup back (the server details list it from this version on, as a sentence; the action is *Phase 2*, part 2C) |
 | Drive above 80% / 95% | Warning badge with a breakdown of space used |
 | Drive full | Old backups pruned automatically (never below the two latest); if still full, backups stop and the user is told why |
 | Backups missing from Drive | Red warning: backups were deleted outside the app |
