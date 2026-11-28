@@ -1622,8 +1622,8 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
                 };
                 if let Some(mut e) = entry_from_result(&j2, env.now_unix(), r) {
                     // The worker's `bytes_added` is its own report: a backup cannot have added
-                    // more than privd relayed (ipc.md section 29), so a forged figure cannot
-                    // stay in the quota estimate.
+                    // more than the uploads the helper committed (ipc.md section 29; downloads
+                    // do not count), so a forged figure cannot stay in the quota estimate.
                     e.bytes_added = e.bytes_added.min(relayed);
                     // `recorded` says that privd added the backup, not that the call ran.
                     let added = rec.add(e);

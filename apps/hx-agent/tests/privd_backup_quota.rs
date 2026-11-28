@@ -328,6 +328,32 @@ async fn a_forged_bytes_added_is_recorded_no_larger_than_the_bytes_privd_relayed
         rig.runner.quota("main").unwrap().estimate,
         QUOTA_MIN_ESTIMATE
     );
+    // Reading does not raise the bound: a worker that downloads a lot and uploads little is
+    // recorded at no more than its uploads.
+    let rig = Rig::ready().await;
+    rig.host.set_disk_used(None);
+    rig.worker(|w| {
+        let pack = w.put(T::Pack, &body(2000, 5));
+        for _ in 0..50 {
+            assert!(matches!(w.read(T::Pack, &pack), Reply::Read(_)));
+        }
+        let s = w.put(T::Snapshot, &body(100, 12));
+        w.finish_ok(pb::JobResult {
+            snapshot_id: Bytes::copy_from_slice(&s),
+            bytes_added: u64::MAX,
+            ..Default::default()
+        });
+    });
+    let out = run(&rig).await;
+    assert!(out.result.is_ok(), "{}", rig.audit());
+    assert!(
+        out.transfer_bytes > 100_000,
+        "the downloads were relayed too"
+    );
+    assert_eq!(
+        rig.runner.completed("main").unwrap().backups[0].bytes_added,
+        2100
+    );
     // A reported figure under what was relayed is kept as it is.
     let rig = Rig::ready().await;
     rig.worker(backup_ok); // bytes_added 1000 over a 100 byte relay

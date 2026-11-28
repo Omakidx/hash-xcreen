@@ -49,7 +49,7 @@ use crate::privd::progress::ProgressSender;
 ///
 /// The flag is true when the job listed or read that snapshot before: it existed, so it is not
 /// the job's own and is not recorded (ipc.md section 29). The number is the object bytes privd
-/// itself relayed for the job, which bounds the `bytes_added` that is recorded.
+/// relayed and the Drive helper committed as `Write` uploads for the job (downloads do not count), which bounds the `bytes_added` that is recorded.
 pub type BackupHook = Box<dyn Fn(&pb::JobResult, bool, u64) + Send + Sync>;
 
 /// The largest `PACK` or `INDEX` the Drive helper takes, and so the largest privd relays (ipc.md
@@ -247,6 +247,8 @@ pub struct Session<E: BackupEnv> {
     rate_failed: Option<u64>,
     quota_answer: Option<pb::repo_response::Result>,
     meter: UplinkMeter,
+    /// Bytes of the `Write` uploads the helper committed in this job, whatever their size.
+    committed_upload_bytes: u64,
 }
 
 async fn next_event(l: &mut Option<Link>) -> Option<LinkEvent> {
@@ -323,6 +325,7 @@ impl<E: BackupEnv> Session<E> {
             rate_failed: None,
             quota_answer: None,
             meter: UplinkMeter::new(),
+            committed_upload_bytes: 0,
         }
     }
 
@@ -1016,7 +1019,7 @@ impl<E: BackupEnv> Session<E> {
         {
             let existed = <[u8; 32]>::try_from(r.snapshot_id.as_ref())
                 .is_ok_and(|id| self.preexisting_snapshots.contains(&id));
-            h(&r, existed, self.transfer_bytes());
+            h(&r, existed, self.committed_upload_bytes);
         }
         self.result = Some(r);
         // Wait for `Bye` (or the end of the stream), but not for longer than the grace: a worker
@@ -1342,11 +1345,12 @@ impl<E: BackupEnv> Session<E> {
                 self.send_worker(&f);
             }
             R::Done(d) => {
-                if self
-                    .reqs
-                    .get(&w_id)
-                    .is_some_and(|r| matches!(&r.op, ReqOp::Write(w) if w.end_forwarded))
-                {
+                let committed = self.reqs.get(&w_id).and_then(|r| match &r.op {
+                    ReqOp::Write(w) if w.end_forwarded => Some(w.size),
+                    _ => None,
+                });
+                if let Some(size) = committed {
+                    self.committed_upload_bytes = self.committed_upload_bytes.saturating_add(size);
                     self.meter_finished(d_id, true);
                 }
                 let f = frame(pb::repo_frame::Frame::Response(pb::RepoResponse {
