@@ -170,9 +170,18 @@ const QUOTA_LOOKBACK: usize = 7;
 /// cannot be read): half the desktop's used disk, 64 MiB when that is unknown. `bytes_added` is
 /// the worker's own report, so a record-based estimate is never more than the used disk (at least
 /// 64 MiB) when that is known: a backup cannot add more than the disk holds, and a worker that
-/// reports a huge figure cannot make later backups `QUOTA_SHORT` beyond a first backup.
-/// Saturating throughout: a hostile figure cannot wrap.
-pub fn quota_estimate(rec: Option<&CompletedRecord>, disk_used: Option<u64>) -> u64 {
+/// reports a huge figure cannot make later backups `QUOTA_SHORT` beyond what the disk holds.
+/// The bound is the used disk when it is known and above 0, else `root_size` (the desktop's root
+/// disk size) when it has one, else none: the recording of `bytes_added` is clamped to the bytes
+/// privd relayed (the runner), which holds anyway. Saturating throughout: a hostile figure cannot
+/// wrap.
+pub fn quota_estimate(
+    rec: Option<&CompletedRecord>,
+    disk_used: Option<u64>,
+    root_size: Option<u64>,
+) -> u64 {
+    let disk_used = disk_used.filter(|d| *d > 0);
+    let bound = disk_used.or(root_size.filter(|d| *d > 0));
     match rec.filter(|r| !r.backups.is_empty()) {
         Some(r) => {
             let mut order: Vec<usize> = (0..r.backups.len()).collect();
@@ -189,7 +198,7 @@ pub fn quota_estimate(rec: Option<&CompletedRecord>, disk_used: Option<u64>) -> 
                 .max()
                 .unwrap_or(0);
             let est = largest.saturating_mul(2).max(QUOTA_MIN_ESTIMATE);
-            match disk_used {
+            match bound {
                 Some(d) => est.min(d.max(QUOTA_MIN_ESTIMATE)),
                 None => est,
             }

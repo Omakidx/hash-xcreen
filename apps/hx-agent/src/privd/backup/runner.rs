@@ -1429,6 +1429,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
             resumable: record.resumable,
             generation,
             disk_used: facts.as_ref().and_then(|f| f.disk_used_bytes),
+            root_size: facts.as_ref().and_then(|f| f.root_size_bytes()),
         };
         let handle = JobHandle {
             job_id: job.hex(),
@@ -1496,6 +1497,8 @@ struct JobTask<H: BackupHost, E: BackupEnv> {
     /// The desktop's disk use when the job was admitted (a `BACKUP`): the quota check's
     /// first-backup estimate and the bound of the others.
     disk_used: Option<u64>,
+    /// The root disk size of the desktop's configuration, when it has one.
+    root_size: Option<u64>,
 }
 
 /// What the task made, so that cleanup knows what to remove.
@@ -1572,6 +1575,7 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
             resumable,
             generation,
             disk_used,
+            root_size,
         } = self;
         let kind = spec.kind();
         let job_hex = job.hex();
@@ -1597,7 +1601,7 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
             let env = i.env.clone();
             let (d2, j2) = (desktop.clone(), job_hex.clone());
             let recorded = recorded.clone();
-            s.set_backup_hook(Box::new(move |r, existed| {
+            s.set_backup_hook(Box::new(move |r, existed, relayed| {
                 // Before cleanup, with fsync (ipc.md section 35).
                 let Ok(path) = dirs.completed_path(&d2) else {
                     return;
@@ -1616,7 +1620,11 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
                         return;
                     }
                 };
-                if let Some(e) = entry_from_result(&j2, env.now_unix(), r) {
+                if let Some(mut e) = entry_from_result(&j2, env.now_unix(), r) {
+                    // The worker's `bytes_added` is its own report: a backup cannot have added
+                    // more than privd relayed (ipc.md section 29), so a forged figure cannot
+                    // stay in the quota estimate.
+                    e.bytes_added = e.bytes_added.min(relayed);
                     // `recorded` says that privd added the backup, not that the call ran.
                     let added = rec.add(e);
                     match rec.store(&path) {
@@ -1667,7 +1675,7 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
 
         // The quota check of a `BACKUP`, before anything is snapshotted or uploaded.
         if setup.is_none() && kind == JobKind::Backup {
-            setup = quota_check(&i, &mut s, &desktop, &job_hex, disk_used).await;
+            setup = quota_check(&i, &mut s, &desktop, &job_hex, disk_used, root_size).await;
             if setup.is_none() {
                 setup = s.abort_reason();
             }
@@ -2010,6 +2018,7 @@ async fn quota_check<H: BackupHost, E: BackupEnv>(
     desktop: &str,
     job_hex: &str,
     disk_used: Option<u64>,
+    root_size: Option<u64>,
 ) -> Option<Failure> {
     let rec = match i
         .dirs
@@ -2025,7 +2034,7 @@ async fn quota_check<H: BackupHost, E: BackupEnv>(
             None
         }
     };
-    let estimate = quota_estimate(rec.as_ref(), disk_used);
+    let estimate = quota_estimate(rec.as_ref(), disk_used, root_size);
     match s.query_quota().await {
         QuotaReply::Answer {
             limit,

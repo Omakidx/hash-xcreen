@@ -259,12 +259,31 @@ async fn the_estimate_is_twice_the_largest_increment_of_the_last_seven_and_at_le
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_hostile_increment_cannot_push_the_estimate_past_the_used_disk() {
+async fn a_hostile_increment_cannot_push_the_estimate_past_the_used_disk_or_the_root_size() {
     // The worker's `bytes_added` is untrusted: the estimate is bounded by what the disk holds.
     let rig = Rig::ready().await;
     seed(&rig, &[(100, u64::MAX), (101, u64::MAX / 2 + 7)]);
     assert_eq!(estimate_of(&rig).await, 4 * GIB);
-    // With the disk use unknown the arithmetic still saturates (and the Drive cannot hold it).
+    // A used disk of 0 is no figure (drivers without accounting report 0): the root size bounds.
+    let rig = Rig::ready().await;
+    rig.host.set_disk_used(Some(0));
+    rig.host.set_root_size(Some("40GiB"));
+    seed(&rig, &[(100, u64::MAX)]);
+    assert_eq!(estimate_of(&rig).await, 40 * GIB);
+    // No disk use: the root size bounds it, and a finite Drive with room for it lets the job run.
+    let rig = Rig::ready().await;
+    rig.host.set_disk_used(None);
+    rig.host.set_root_size(Some("40GiB"));
+    seed(&rig, &[(100, u64::MAX)]);
+    quota(&rig, 100 * GIB, 0, 0);
+    assert_eq!(estimate_of(&rig).await, 40 * GIB);
+    // A tiny disk bounds it to the 64 MiB minimum.
+    let rig = Rig::ready().await;
+    rig.host.set_disk_used(Some(MIB));
+    seed(&rig, &[(100, 10 * GIB)]);
+    assert_eq!(estimate_of(&rig).await, QUOTA_MIN_ESTIMATE);
+    // Neither figure: only the recording clamp holds, the arithmetic still saturates (and the
+    // Drive cannot hold the estimate).
     let rig = Rig::ready().await;
     rig.host.set_disk_used(None);
     seed(&rig, &[(100, u64::MAX)]);
@@ -275,11 +294,63 @@ async fn a_hostile_increment_cannot_push_the_estimate_past_the_used_disk() {
         &Failure::QuotaShort
     );
     assert_eq!(rig.runner.quota("main").unwrap().estimate, u64::MAX);
-    // A tiny disk bounds it to the 64 MiB minimum.
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_bytes_added_is_recorded_no_larger_than_the_bytes_privd_relayed() {
+    // The worker claims u64::MAX added; privd relayed a 100 byte snapshot.
     let rig = Rig::ready().await;
-    rig.host.set_disk_used(Some(MIB));
-    seed(&rig, &[(100, 10 * GIB)]);
-    assert_eq!(estimate_of(&rig).await, QUOTA_MIN_ESTIMATE);
+    rig.host.set_disk_used(None);
+    rig.worker(|w| {
+        let s = w.put(T::Snapshot, &body(100, 9));
+        w.finish_ok(pb::JobResult {
+            snapshot_id: Bytes::copy_from_slice(&s),
+            bytes_added: u64::MAX,
+            bytes_processed: 5,
+            ..Default::default()
+        });
+    });
+    let out = run(&rig).await;
+    assert!(out.result.is_ok(), "{}", rig.audit());
+    assert_eq!(out.transfer_bytes, 100);
+    let rec = rig.runner.completed("main").unwrap();
+    assert_eq!(rec.backups.len(), 1);
+    assert_eq!(rec.backups[0].bytes_added, 100);
+    assert_eq!(
+        rec.backups[0].bytes_processed, 5,
+        "only bytes_added is bounded"
+    );
+    // So the next backup is not blocked by it, even with no disk figure and 100 GiB free.
+    quota(&rig, 100 * GIB, 0, 0);
+    rig.worker(backup_ok);
+    assert!(run(&rig).await.result.is_ok(), "{}", rig.audit());
+    assert_eq!(
+        rig.runner.quota("main").unwrap().estimate,
+        QUOTA_MIN_ESTIMATE
+    );
+    // A reported figure under what was relayed is kept as it is.
+    let rig = Rig::ready().await;
+    rig.worker(backup_ok); // bytes_added 1000 over a 100 byte relay
+    run(&rig).await;
+    rig.worker(|w| {
+        let s = w.put(T::Snapshot, &body(100, 10));
+        w.put(T::Pack, &body(5000, 3));
+        w.finish_ok(pb::JobResult {
+            snapshot_id: Bytes::copy_from_slice(&s),
+            bytes_added: 4000,
+            ..Default::default()
+        });
+    });
+    run(&rig).await;
+    let added: Vec<u64> = rig
+        .runner
+        .completed("main")
+        .unwrap()
+        .backups
+        .iter()
+        .map(|b| b.bytes_added)
+        .collect();
+    assert_eq!(added, vec![100, 4000]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

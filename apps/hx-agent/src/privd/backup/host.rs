@@ -61,6 +61,35 @@ pub struct DesktopFacts {
     pub disk_used_bytes: Option<u64>,
 }
 
+impl DesktopFacts {
+    /// The size of the desktop's root disk (`root.size`, like `40GiB`) in bytes, when it has one
+    /// and it parses. Incus sizes are a number with an optional unit, decimal (`GB`) or binary
+    /// (`GiB`); anything else is `None`.
+    pub fn root_size_bytes(&self) -> Option<u64> {
+        parse_size(self.config.get("root.size")?)
+    }
+}
+
+fn parse_size(text: &str) -> Option<u64> {
+    let t = text.trim();
+    let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+    let (n, unit) = t.split_at(digits);
+    let n: u64 = n.parse().ok()?;
+    let mult: u64 = match unit.trim() {
+        "" | "B" => 1,
+        "kB" | "KB" => 1_000,
+        "MB" => 1_000_000,
+        "GB" => 1_000_000_000,
+        "TB" => 1_000_000_000_000,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        "TiB" => 1 << 40,
+        _ => return None,
+    };
+    n.checked_mul(mult)
+}
+
 /// What a job does with the desktop's files (the host's view of a job kind).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostKind {
@@ -253,7 +282,9 @@ impl<T: Transport + Clone + 'static> BackupHost for IncusHost<T> {
             .instance_state(instance)
             .await
             .ok()
-            .and_then(|st| st.disk_root_usage_bytes);
+            .and_then(|st| st.disk_root_usage_bytes)
+            // Drivers without accounting report nothing or 0; an installed OS never uses 0.
+            .filter(|b| *b > 0);
         Ok(Some(DesktopFacts {
             recipe: inst
                 .config
@@ -384,5 +415,40 @@ impl<T: Transport + Clone + 'static> BackupHost for IncusHost<T> {
 
     fn pool_space(&self) -> Option<(u64, u64)> {
         self.probe.pool_space(&self.naming.pool)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts(size: Option<&str>) -> DesktopFacts {
+        DesktopFacts {
+            config: size
+                .map(|s| BTreeMap::from([("root.size".to_string(), s.to_string())]))
+                .unwrap_or_default(),
+            ..DesktopFacts::default()
+        }
+    }
+
+    #[test]
+    fn the_root_size_parses_incus_sizes_and_nothing_else() {
+        let n = |s| facts(Some(s)).root_size_bytes();
+        assert_eq!(n("40GiB"), Some(40 << 30));
+        assert_eq!(n("40GB"), Some(40_000_000_000));
+        assert_eq!(n("512MiB"), Some(512 << 20));
+        assert_eq!(n("1000"), Some(1000));
+        assert_eq!(n(" 5 TiB "), Some(5 << 40));
+        for bad in [
+            "",
+            "GiB",
+            "-1GiB",
+            "1.5GiB",
+            "40 parsecs",
+            "18446744073709551615TiB",
+        ] {
+            assert_eq!(n(bad), None, "{bad:?}");
+        }
+        assert_eq!(facts(None).root_size_bytes(), None);
     }
 }

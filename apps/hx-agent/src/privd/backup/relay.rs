@@ -48,8 +48,9 @@ use crate::privd::progress::ProgressSender;
 /// Called with the accepted result of a successful `BACKUP`.
 ///
 /// The flag is true when the job listed or read that snapshot before: it existed, so it is not
-/// the job's own and is not recorded (ipc.md section 29).
-pub type BackupHook = Box<dyn Fn(&pb::JobResult, bool) + Send + Sync>;
+/// the job's own and is not recorded (ipc.md section 29). The number is the object bytes privd
+/// itself relayed for the job, which bounds the `bytes_added` that is recorded.
+pub type BackupHook = Box<dyn Fn(&pb::JobResult, bool, u64) + Send + Sync>;
 
 /// The largest `PACK` or `INDEX` the Drive helper takes, and so the largest privd relays (ipc.md
 /// section 29, "Memory").
@@ -1015,7 +1016,7 @@ impl<E: BackupEnv> Session<E> {
         {
             let existed = <[u8; 32]>::try_from(r.snapshot_id.as_ref())
                 .is_ok_and(|id| self.preexisting_snapshots.contains(&id));
-            h(&r, existed);
+            h(&r, existed, self.transfer_bytes());
         }
         self.result = Some(r);
         // Wait for `Bye` (or the end of the stream), but not for longer than the grace: a worker

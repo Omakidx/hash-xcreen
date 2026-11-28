@@ -273,6 +273,16 @@ impl FakeHost {
         }
     }
 
+    /// Sets the `root.size` of the desktop's configuration (`None`: none).
+    pub fn set_root_size(&self, size: Option<&str>) {
+        if let Some(f) = lock(&self.state).facts.as_mut() {
+            match size {
+                Some(s) => f.config.insert("root.size".into(), s.into()),
+                None => f.config.remove("root.size"),
+            };
+        }
+    }
+
     /// Seeds a helper of `job` (a leftover of a crash).
     pub fn add_helper(&self, job: JobId) {
         lock(&self.state).helpers.insert(job.hex(), job);

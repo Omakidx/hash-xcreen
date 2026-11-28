@@ -524,3 +524,36 @@ async fn made_up_desktop_ids_make_no_buckets_and_their_audit_lines_are_throttled
     // A desktop privd manages keeps its own bucket.
     ok(call(&h, Role::Gateway, presence_on("main", true)).await);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hosts_disk_use_is_none_when_incus_reports_nothing_or_zero() {
+    use hx_agent::privd::backup::host::{BackupHost, IncusHost};
+    use hx_agent::privd::testing::FakeProbe;
+    let h = Harness::start(me());
+    ready(&h).await;
+    let host = IncusHost::new(
+        h.incus.client(),
+        hx_provision::host::Naming::production(),
+        h.runner.clone(),
+        std::sync::Arc::new(FakeProbe::default()),
+    );
+    let set = |extra: serde_json::Value| {
+        h.incus.with(|s| {
+            s.instances.get_mut("hx-main").unwrap().state_extra = extra;
+        });
+    };
+    let used = || async {
+        host.desktop_facts("hx-main")
+            .await
+            .unwrap()
+            .unwrap()
+            .disk_used_bytes
+    };
+    set(serde_json::json!({"disk": {"root": {"usage": 5_368_709_120u64}}}));
+    assert_eq!(used().await, Some(5_368_709_120));
+    // A driver without accounting reports 0 (or nothing): that is no figure.
+    set(serde_json::json!({"disk": {"root": {"usage": 0}}}));
+    assert_eq!(used().await, None);
+    set(serde_json::json!({"disk": {}}));
+    assert_eq!(used().await, None);
+}
