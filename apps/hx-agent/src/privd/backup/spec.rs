@@ -64,8 +64,6 @@ pub struct BackupParams {
     pub excludes: Vec<String>,
     /// The Docker backup mode.
     pub docker_mode: pb::DockerMode,
-    /// Whether Docker is enabled on the desktop.
-    pub docker_enabled: bool,
     /// The schedule kind, a tag (`manual`, `scheduled`).
     pub schedule: String,
 }
@@ -75,7 +73,6 @@ impl Default for BackupParams {
         Self {
             excludes: Vec::new(),
             docker_mode: pb::DockerMode::Complete,
-            docker_enabled: false,
             schedule: "manual".into(),
         }
     }
@@ -194,6 +191,12 @@ pub fn manifest_input(facts: &DesktopFacts, agent_version: &str) -> pb::Manifest
     }
 }
 
+/// Whether Docker is enabled on the desktop: the instance has `security.nesting` on (ipc.md
+/// section 6.9). privd derives it from the desktop's configuration, so a caller cannot state it.
+pub fn docker_enabled(facts: &DesktopFacts) -> bool {
+    facts.config.get("security.nesting").map(String::as_str) == Some("true")
+}
+
 /// What [`build_job`] needs besides the spec.
 pub struct BuildCtx<'a> {
     /// The 16 random bytes of the job.
@@ -233,7 +236,8 @@ pub fn build_job(spec: &JobSpec, ctx: &BuildCtx<'_>) -> Result<pb::Job, SpecErro
                 excludes: p.excludes.clone(),
                 docker_mode: p.docker_mode as i32,
                 tags,
-                docker_enabled: p.docker_enabled,
+                // Derived from the desktop's own configuration, never from the caller.
+                docker_enabled: docker_enabled(facts),
             })
         }
         JobSpec::Snapshots => Spec::Snapshots(pb::SnapshotsSpec {}),
@@ -318,6 +322,40 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
         }
+    }
+
+    #[test]
+    fn docker_is_derived_from_the_desktops_configuration_and_never_from_the_caller() {
+        let mut f = facts();
+        assert!(!docker_enabled(&f));
+        f.config.insert("security.nesting".into(), "true".into());
+        assert!(docker_enabled(&f));
+        f.config.insert("security.nesting".into(), "false".into());
+        assert!(!docker_enabled(&f));
+        // The built job carries what the facts say, whatever the params are.
+        let ctx = |facts: &DesktopFacts| {
+            let completed = CompletedRecord::default();
+            let job = build_job(
+                &JobSpec::Backup(BackupParams::default()),
+                &BuildCtx {
+                    job_id: [1; 16],
+                    facts: Some(facts),
+                    snapshot: Some("hx-backup-1-dead"),
+                    completed: &completed,
+                    agent_version: "0.1.0",
+                    slot0_len: 32,
+                    slot1_len: None,
+                },
+            )
+            .unwrap();
+            match job.spec {
+                Some(pb::job::Spec::Backup(b)) => b.docker_enabled,
+                _ => panic!("not a backup"),
+            }
+        };
+        assert!(!ctx(&f));
+        f.config.insert("security.nesting".into(), "true".into());
+        assert!(ctx(&f));
     }
 
     #[test]

@@ -12,6 +12,7 @@
 //! holds a `JobRunner<IncusHost<T>, DaemonEnv<T>>`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,16 +22,17 @@ use hx_provision::incus::JobId;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use zeroize::Zeroizing;
 
-use super::completed::{CompletedRecord, entry_from_result};
-use super::creds::{CredError, drive_token_present, read_backup_key};
+use super::completed::{CompletedRecord, MAX_FORGET_PER_JOB, entry_from_result, forget_list};
+use super::creds::{CredError, backup_key_present, drive_token_present, read_backup_key};
 use super::drive_link::{self, OpenParams};
+use super::history::{History, HistoryEntry};
 use super::host::{BackupHost, HelperPlan, HostKind};
 use super::progress::{JobProgress, cleanup_index};
 use super::recovery::{Recovery, RecoveryReport, check_run_dir};
 use super::relay::{Reporter, RunEnd, Session};
 use super::slot::{
     Backoff, BackoffReason, BackupDirs, JobRecord, RecordError, ResumeRecord, SlotGuard, SlotTable,
-    hex, kind_name, remove_record,
+    hex, kind_name, parse_hex32, remove_record,
 };
 use super::spec::{BuildCtx, JobSecrets, JobSpec, SpecError, build_job};
 use super::worker_link;
@@ -72,6 +74,10 @@ pub struct JobRequest {
     pub folder: Option<String>,
     /// Where the §4 `Progress` frames of the job go.
     pub progress: Option<ProgressSender>,
+    /// A `RESTORE` only: the snapshot must be an entry of `completed.json`, else the job is
+    /// refused (`UnknownSnapshot`), and a fresh target must fit in the pool. `RestoreStart` sets
+    /// it; the restore onto a new server (2C), which has no record yet, will not.
+    pub require_recorded_snapshot: bool,
 }
 
 /// Why a job was not admitted. Nothing was created.
@@ -101,9 +107,12 @@ pub enum StartError {
     /// The Drive token credential is missing; `DRIVE_RECONNECT` was set.
     #[error("the Drive token is missing; reconnect Google Drive")]
     DriveReconnect,
-    /// The pool has too little free space for a snapshot.
-    #[error("the storage pool has too little free space for a snapshot")]
+    /// The pool has too little free space for a snapshot or for a fresh restore target.
+    #[error("the storage pool has too little free space for this job")]
     DiskFull,
+    /// `require_recorded_snapshot` was set and the snapshot is not one privd recorded.
+    #[error("the snapshot is not one of the backups privd recorded")]
+    UnknownSnapshot,
     /// The backup key cannot be used.
     #[error(transparent)]
     BackupKey(#[from] CredError),
@@ -133,8 +142,18 @@ pub enum StartError {
 pub struct JobHandle {
     /// The job id, 32 hex digits.
     pub job_id: String,
+    /// The job id, the 16 raw bytes (the `Hello.job_id` of the repository link).
+    pub job_raw: [u8; 16],
     /// The desktop.
     pub desktop_id: String,
+    /// A `RESTORE` resumed the kept target of the same snapshot.
+    pub resumed: bool,
+    /// A `RESTORE` deleted the kept target of another snapshot at the end of admission.
+    pub discarded_previous: bool,
+    /// A `FORGET_PRUNE`: how many ids the job names (at most 1 800).
+    pub forget_count: u32,
+    /// A `FORGET_PRUNE`: how many more ids a later prune will name.
+    pub forget_remaining: u32,
     status: watch::Receiver<JobStatus>,
     cancel: CancelToken,
 }
@@ -178,6 +197,9 @@ impl JobHandle {
                     peak_ctl_bytes: 0,
                     transfer_bytes: 0,
                     phases: Vec::new(),
+                    finished_unix: 0,
+                    recorded: false,
+                    restore_snapshot: None,
                 });
             }
         }
@@ -186,6 +208,7 @@ impl JobHandle {
 
 struct Active {
     job_id: String,
+    kind: JobKind,
     cancel: CancelToken,
     status: watch::Receiver<JobStatus>,
 }
@@ -200,6 +223,9 @@ struct Inner<H: BackupHost, E: BackupEnv> {
     budget: Arc<Semaphore>,
     active: Mutex<HashMap<String, Active>>,
     last: Mutex<HashMap<String, JobStatus>>,
+    /// `history.json` of each desktop, loaded on first use and written through (ipc.md
+    /// section 35).
+    history: Mutex<HashMap<String, History>>,
     /// The single source of truth for admission and for `recovery_state()`.
     recovery: Mutex<RecoveryState>,
     /// When each blocked desktop's cleanup last ran at an admission (monotonic ms).
@@ -225,7 +251,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Where crash recovery stands (ipc.md section 35): what W5b shows.
+/// Where crash recovery stands (ipc.md section 35): what `BackupStatus` shows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecoveryState {
     /// The host-wide steps have all looked at everything.
@@ -240,6 +266,22 @@ pub struct RecoveryState {
     pub repeats: u32,
     /// Whether the last run changed the set of failures (the back-off starts again).
     pub changed: bool,
+}
+
+/// What [`JobRunner::cancel_job`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// The desktop has no active job.
+    NoJob,
+    /// The active job was asked to stop (the answer does not wait for its cleanup).
+    Cancelled {
+        /// The job, 32 hex digits.
+        job_id: String,
+        /// Its kind.
+        kind: JobKind,
+    },
+    /// A job id was given and the active job has another.
+    Mismatch,
 }
 
 /// Which failures end in which state of privd (ipc.md section 31, "Effects"); separated from the
@@ -348,6 +390,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
                 budget: Arc::new(Semaphore::new(RELAY_FRAME_SLOTS)),
                 active: Mutex::new(HashMap::new()),
                 last: Mutex::new(HashMap::new()),
+                history: Mutex::new(HashMap::new()),
                 recovery: Mutex::new(RecoveryState::default()),
                 retried_at: Mutex::new(HashMap::new()),
                 recovery_run: tokio::sync::Mutex::new(()),
@@ -516,7 +559,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
 
     /// Deletes the restore target kept for `desktop` (marker and job checks as in ipc.md
     /// section 24) and then its `resume.json`, audited. `Ok(false)` when nothing was kept.
-    /// Refused (`Busy`) while the desktop's slot is held. W5b exposes it.
+    /// Refused (`Busy`) while the desktop's slot is held. `DiscardRestore` exposes it.
     pub async fn discard_resume(&self, desktop: &str) -> Result<bool, StartError> {
         let i = &self.inner;
         if !i.env.desktop_known(desktop) || !crate::privd::is_safe_desktop_id(desktop) {
@@ -592,6 +635,19 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
                 }
             }
         }
+        // The files were removed with the records; the cache must not bring them back.
+        {
+            let mut h = lock(&i.history);
+            if all {
+                h.clear();
+                lock(&i.last).clear();
+            } else {
+                for d in desktops {
+                    h.remove(d);
+                    lock(&i.last).remove(d);
+                }
+            }
+        }
         rep
     }
 
@@ -614,6 +670,116 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
             }
             None => false,
         }
+    }
+
+    /// Cancels the active job of `desktop`, of any kind, when it is `job` (32 hex digits) or
+    /// when no id is given (ipc.md section 6.14). Returns at once.
+    pub fn cancel_job(&self, desktop: &str, job: Option<&str>) -> CancelOutcome {
+        match lock(&self.inner.active).get(desktop) {
+            None => CancelOutcome::NoJob,
+            Some(a) if job.is_some_and(|j| j != a.job_id) => CancelOutcome::Mismatch,
+            Some(a) => {
+                a.cancel.cancel(CancelReason::Cancelled);
+                CancelOutcome::Cancelled {
+                    job_id: a.job_id.clone(),
+                    kind: a.kind,
+                }
+            }
+        }
+    }
+
+    /// The status of the active job of `desktop`, if there is one.
+    pub fn current(&self, desktop: &str) -> Option<JobStatus> {
+        lock(&self.inner.active)
+            .get(desktop)
+            .map(|a| a.status.borrow().clone())
+    }
+
+    /// Subscribes to the active job of `desktop`: its id (32 hex digits), its kind and a receiver
+    /// that changes whenever the state, the progress or the outcome does.
+    pub fn watch(&self, desktop: &str) -> Option<(String, JobKind, watch::Receiver<JobStatus>)> {
+        lock(&self.inner.active)
+            .get(desktop)
+            .map(|a| (a.job_id.clone(), a.kind, a.status.clone()))
+    }
+
+    /// What `history.json` says of the finished jobs of `desktop` (loaded on first use; a file
+    /// that cannot be read is ignored and audited once).
+    pub fn history(&self, desktop: &str) -> History {
+        let i = &self.inner;
+        let mut map = lock(&i.history);
+        map.entry(desktop.to_string())
+            .or_insert_with(|| self.load_history(desktop))
+            .clone()
+    }
+
+    fn load_history(&self, desktop: &str) -> History {
+        let i = &self.inner;
+        let loaded = i
+            .dirs
+            .history_path(desktop)
+            .map_err(|e| e.to_string())
+            .and_then(|p| History::load(&p).map_err(|e| e.to_string()));
+        match loaded {
+            Ok(h) => h,
+            Err(e) => {
+                i.env.audit(&format!(
+                    "backup: the history of {desktop} cannot be read and is ignored: {e}"
+                ));
+                History::default()
+            }
+        }
+    }
+
+    /// Writes a finished job into the history (before its status reports `FINISHED`).
+    fn record_history(
+        &self,
+        desktop: &str,
+        outcome: &JobOutcome,
+        started_unix: u64,
+        read_data_percent: Option<u32>,
+    ) {
+        let i = &self.inner;
+        let mut map = lock(&i.history);
+        let h = map
+            .entry(desktop.to_string())
+            .or_insert_with(|| self.load_history(desktop));
+        h.record(
+            HistoryEntry::from_outcome(outcome, started_unix),
+            read_data_percent,
+        );
+        match i.dirs.history_path(desktop) {
+            Ok(p) => {
+                if let Err(e) = h.store(&p) {
+                    i.env.audit(&format!(
+                        "backup: cannot write the history of {desktop}: {e}"
+                    ));
+                }
+            }
+            Err(e) => i.env.audit(&format!(
+                "backup: cannot write the history of {desktop}: {e}"
+            )),
+        }
+    }
+
+    /// The daemon's side of the runner (audit, clock, flags), for the commands.
+    pub fn env(&self) -> &Arc<E> {
+        &self.inner.env
+    }
+
+    /// Whether privd manages a desktop with this id.
+    pub fn desktop_known(&self, desktop: &str) -> bool {
+        self.inner.env.desktop_known(desktop) && crate::privd::is_safe_desktop_id(desktop)
+    }
+
+    /// The back-off of `desktop` while it runs (`backoff.json`); `None` when there is none or
+    /// it has passed or cannot be read.
+    pub fn backoff(&self, desktop: &str) -> Option<Backoff> {
+        let p = self.inner.dirs.backoff_path(desktop).ok()?;
+        Backoff::load(&p)
+            .ok()
+            .flatten()
+            .filter(|b| b.until_unix > self.inner.env.now_unix())
     }
 
     /// The completed-backups record of `desktop` (ipc.md section 35).
@@ -728,6 +894,13 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         if kind == JobKind::Backup && i.env.flags_for(&desktop).contains(&Flag::BackupTakenOver) {
             return Err(StartError::TakenOver);
         }
+        // The backup key before the Drive token (ipc.md section 26, decision 20): a host that never
+        // set backups up answers BACKUP_NOT_CONFIGURED and must not be told to reconnect Drive.
+        if matches!(req.repo_password, RepoPassword::HostBackupKey)
+            && !backup_key_present(i.cfg.credentials_dir.as_deref())
+        {
+            return Err(StartError::BackupKey(CredError::Missing));
+        }
         if !drive_token_present(&i.cfg.drive_cred) {
             i.env.set_flag(None, Flag::DriveReconnect, true);
             i.env
@@ -741,6 +914,26 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
                 _ => return Err(StartError::DiskFull),
             }
         }
+        // A restore for a caller that asked for the check: the snapshot must be one privd recorded
+        // (ipc.md section 7 rule 16), under the slot.
+        let recorded_bytes: Option<u64> = match &req.spec {
+            JobSpec::Restore { snapshot_id, .. } if req.require_recorded_snapshot => {
+                let rec = CompletedRecord::load(
+                    &i.dirs
+                        .completed_path(&desktop)
+                        .map_err(|e| StartError::Record(e.to_string()))?,
+                )
+                .map_err(rec_err)?;
+                Some(
+                    rec.backups
+                        .iter()
+                        .find(|b| b.id().as_ref() == Some(snapshot_id))
+                        .ok_or(StartError::UnknownSnapshot)?
+                        .bytes_processed,
+                )
+            }
+            _ => None,
+        };
         // The secrets, read now and moved into the job.
         let slot0 = match std::mem::replace(&mut req.repo_password, RepoPassword::HostBackupKey) {
             RepoPassword::HostBackupKey => {
@@ -821,6 +1014,19 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         } else {
             (None, false, None)
         };
+        // A fresh target needs room for what it will hold and the pool's reserve (the larger of
+        // 2 GiB and 15%); a resumed target already has its space.
+        if kind == JobKind::Restore
+            && !reuse_target
+            && let Some(bytes) = recorded_bytes
+        {
+            match i.host.pool_space() {
+                Some((total, free))
+                    if free
+                        >= bytes.saturating_add((2 * GIB).max(total.saturating_mul(15) / 100)) => {}
+                _ => return Err(StartError::DiskFull),
+            }
+        }
         let instance = format!("{}{desktop}", i.cfg.instance_prefix);
         let facts = if kind == JobKind::Backup {
             Some(
@@ -843,6 +1049,17 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
             .map_err(rec_err)?
         } else {
             CompletedRecord::default()
+        };
+        let (forget_count, forget_remaining) = match &spec {
+            JobSpec::ForgetPrune { retention } => {
+                let all = forget_list(&completed, retention).len();
+                let n = all.min(MAX_FORGET_PER_JOB);
+                (
+                    u32::try_from(n).unwrap_or(u32::MAX),
+                    u32::try_from(all - n).unwrap_or(u32::MAX),
+                )
+            }
+            _ => (0, 0),
         };
         let job_msg = build_job(
             &spec,
@@ -910,6 +1127,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
             job_id: job.hex(),
             kind,
             desktop_id: desktop.clone(),
+            started_unix: now,
             state: JobState::Starting,
             progress: None,
             paused_until_ms: None,
@@ -920,6 +1138,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
             desktop.clone(),
             Active {
                 job_id: job.hex(),
+                kind,
                 cancel: cancel.clone(),
                 status: rx.clone(),
             },
@@ -961,7 +1180,12 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         };
         let handle = JobHandle {
             job_id: job.hex(),
+            job_raw: raw,
             desktop_id: desktop,
+            resumed: reuse_target,
+            discarded_previous: discard_after.is_some(),
+            forget_count,
+            forget_remaining,
             status: rx,
             cancel,
         };
@@ -1058,17 +1282,16 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
                 outcome.permission_answers
             ));
         }
-        let outcome = Arc::new(outcome);
+        // The history and the `last` status were written, the `active` entry removed and the slot
+        // released inside `execute`, all before this: a watcher woken by `FINISHED` finds the job
+        // in `last`.
         tx.send_modify(|s| {
             s.state = JobState::Finished;
             s.outcome = Some(outcome.clone());
         });
-        let final_status = tx.borrow().clone();
-        lock(&i.last).insert(desktop.clone(), final_status);
-        // The `active` entry was removed, and the slot released, inside `execute`.
     }
 
-    async fn execute(self) -> JobOutcome {
+    async fn execute(self) -> Arc<JobOutcome> {
         let Self {
             inner: i,
             job,
@@ -1109,10 +1332,12 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
             deadline,
             reporter,
         );
+        let recorded = Arc::new(AtomicBool::new(false));
         if kind == JobKind::Backup {
             let dirs = i.dirs.clone();
             let env = i.env.clone();
             let (d2, j2) = (desktop.clone(), job_hex.clone());
+            let recorded = recorded.clone();
             s.set_backup_hook(Box::new(move |r, existed| {
                 // Before cleanup, with fsync (ipc.md section 35).
                 let Ok(path) = dirs.completed_path(&d2) else {
@@ -1134,8 +1359,11 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
                 };
                 if let Some(e) = entry_from_result(&j2, env.now_unix(), r) {
                     rec.add(e);
-                    if let Err(e) = rec.store(&path) {
-                        env.audit(&format!("backup job {j2}: cannot record the backup: {e}"));
+                    match rec.store(&path) {
+                        Ok(()) => recorded.store(true, Ordering::SeqCst),
+                        Err(e) => {
+                            env.audit(&format!("backup job {j2}: cannot record the backup: {e}"));
+                        }
                     }
                 }
             }));
@@ -1149,13 +1377,26 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
 
         s.enter_phase(1);
         // Step 2: the Drive session.
-        if let Err(f) = drive_link::open(&mut s, &i.cfg.drive_socket, &open, raw).await {
-            setup = Some(f);
-        } else if open.takeover {
-            // The new owner starts no write job for 2 minutes (ipc.md section 29).
-            if let Ok(p) = i.dirs.backoff_path(&desktop) {
-                let until = i.env.now_unix() + hx_ipc::repo::TAKEOVER_QUIET_PERIOD.as_secs();
-                let _ = Backoff::extend(&p, until, BackoffReason::Takeover);
+        match drive_link::open(&mut s, &i.cfg.drive_socket, &open, raw).await {
+            Err(f) => setup = Some(f),
+            Ok(()) => {
+                // The Drive helper has just used the token: it works, so the host no longer needs
+                // the user to reconnect Drive (ipc.md section 26, decision 20). Only privd can
+                // prove it, which is why gatewayd cannot clear the flag.
+                if i.env.flags_for(&desktop).contains(&Flag::DriveReconnect) {
+                    i.env.set_flag(None, Flag::DriveReconnect, false);
+                    i.env.audit(
+                        "needs_attention=DRIVE_RECONNECT cleared (the Drive helper opened the repository)",
+                    );
+                }
+                if open.takeover {
+                    // The new owner starts no write job for 2 minutes (ipc.md section 29).
+                    if let Ok(p) = i.dirs.backoff_path(&desktop) {
+                        let until =
+                            i.env.now_unix() + hx_ipc::repo::TAKEOVER_QUIET_PERIOD.as_secs();
+                        let _ = Backoff::extend(&p, until, BackoffReason::Takeover);
+                    }
+                }
             }
         }
         if setup.is_none() {
@@ -1287,7 +1528,20 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
             {
                 apply_effects(&i, &desktop, &job_hex, &Failure::Repo(c));
             }
-        } else if let (Ok(r), JobSpec::ForgetPrune { .. }) = (&result, &spec) {
+        }
+        // A failed check raises its own alert and sets no back-off (a check only reads); a
+        // check that was cancelled did not fail.
+        if let Err(f) = &result
+            && kind == JobKind::Check
+            && *f != Failure::Cancelled
+        {
+            i.env.alert(&Alert {
+                kind: AlertKind::CheckFailed,
+                desktop_id: desktop.clone(),
+                job_id: job_hex.clone(),
+            });
+        }
+        if let (Ok(r), JobSpec::ForgetPrune { .. }) = (&result, &spec) {
             let _ = r;
             if let Some(pb::job::Spec::ForgetPrune(fp)) = &job_msg.spec {
                 let ids: Vec<[u8; 32]> = fp
@@ -1331,23 +1585,13 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
             snapshot_hex.as_deref(),
         )
         .await;
-        // The `active` entry goes before the slot is released, and only if it is this job's: a
-        // waiter that starts the next job the moment the slot is free must find its own entry.
-        {
-            let mut a = lock(&i.active);
-            if a.get(&desktop).is_some_and(|x| x.job_id == job_hex) {
-                a.remove(&desktop);
-            }
-        }
         let peak_ctl_bytes = s.peak_ctl_bytes();
         let transfer_bytes = s.transfer_bytes();
         let phases = s.phase_history();
-        drop(guard);
-        drop(reserved);
-        JobOutcome {
-            job_id: job_hex,
+        let outcome = Arc::new(JobOutcome {
+            job_id: job_hex.clone(),
             kind,
-            desktop_id: desktop,
+            desktop_id: desktop.clone(),
             result: result.map(|r| JobSuccess {
                 result: r,
                 restore_target: kept_target,
@@ -1356,8 +1600,51 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
             peak_ctl_bytes,
             transfer_bytes,
             phases,
+            finished_unix: i.env.now_unix(),
+            recorded: recorded.load(Ordering::SeqCst),
+            restore_snapshot: snapshot_hex.as_deref().and_then(parse_hex32),
+        });
+        // What `BackupStatus` shows is written before the job leaves `active` (a poller sees the
+        // job in one place or the other) and before its status reports `FINISHED`.
+        let started_unix = tx.borrow().started_unix;
+        let read_data_percent = match &spec {
+            JobSpec::Check { read_data_percent } => Some(*read_data_percent),
+            _ => None,
+        };
+        record_history(&i, &desktop, &outcome, started_unix, read_data_percent);
+        let mut final_status = tx.borrow().clone();
+        final_status.state = JobState::Finished;
+        final_status.outcome = Some(outcome.clone());
+        lock(&i.last).insert(desktop.clone(), final_status);
+        // The `active` entry goes before the slot is released, and only if it is this job's: a
+        // waiter that starts the next job the moment the slot is free must find its own entry.
+        {
+            let mut a = lock(&i.active);
+            if a.get(&desktop).is_some_and(|x| x.job_id == job_hex) {
+                a.remove(&desktop);
+            }
         }
+        drop(guard);
+        drop(reserved);
+        outcome
     }
+}
+
+/// Writes a finished job into the history of its desktop (the `Inner` form of
+/// [`JobRunner::record_history`], for the job task).
+fn record_history<H: BackupHost, E: BackupEnv>(
+    i: &Arc<Inner<H, E>>,
+    desktop: &str,
+    outcome: &JobOutcome,
+    started_unix: u64,
+    read_data_percent: Option<u32>,
+) {
+    JobRunner { inner: i.clone() }.record_history(
+        desktop,
+        outcome,
+        started_unix,
+        read_data_percent,
+    );
 }
 
 fn detail_of(f: &Failure) -> String {

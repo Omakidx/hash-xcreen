@@ -1021,6 +1021,7 @@ impl Rig {
             takeover: false,
             folder: None,
             progress: None,
+            require_recorded_snapshot: false,
         }
     }
 

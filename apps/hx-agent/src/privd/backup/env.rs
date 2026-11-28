@@ -87,6 +87,7 @@ impl<T: Transport + Clone + 'static> BackupEnv for DaemonEnv<T> {
     fn alert(&self, alert: &Alert) {
         let what = match alert.kind {
             AlertKind::Integrity => "integrity",
+            AlertKind::CheckFailed => "check_failed",
         };
         // The hook of 2B (ntfy, webhooks) replaces this line; until then the owner finds it in
         // the audit log and the journal.
@@ -122,8 +123,7 @@ impl<T: Transport + Clone + 'static> BackupEnv for DaemonEnv<T> {
 pub type DaemonRunner<T> = JobRunner<IncusHost<T>, DaemonEnv<T>>;
 
 impl<T: Transport + Clone + 'static> Daemon<T> {
-    /// The backup job runner (the internal API that the commands of ipc.md section 6.14 will
-    /// use; today they all answer `UNIMPLEMENTED`).
+    /// The backup job runner (the internal API that the commands of ipc.md section 6.14 use).
     pub fn backups(&self) -> &DaemonRunner<T> {
         &self.backup
     }

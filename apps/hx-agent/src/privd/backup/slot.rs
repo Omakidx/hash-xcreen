@@ -113,6 +113,11 @@ impl BackupDirs {
         Ok(self.desktop_dir(desktop_id)?.join("backoff.json"))
     }
 
+    /// `history.json` (ipc.md section 35).
+    pub fn history_path(&self, desktop_id: &str) -> io::Result<PathBuf> {
+        Ok(self.desktop_dir(desktop_id)?.join("history.json"))
+    }
+
     /// `completed.json`.
     pub fn completed_path(&self, desktop_id: &str) -> io::Result<PathBuf> {
         Ok(self.desktop_dir(desktop_id)?.join("completed.json"))
@@ -147,7 +152,8 @@ pub fn hex(bytes: &[u8]) -> String {
     s
 }
 
-fn parse_hex16(s: &str) -> Option<[u8; 16]> {
+/// Parses 32 lower-case hex digits (a job id).
+pub fn parse_hex16(s: &str) -> Option<[u8; 16]> {
     if s.len() != 32
         || !s
             .bytes()
