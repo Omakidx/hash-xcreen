@@ -1972,6 +1972,8 @@ async fn check_failed_is_raised_only_when_the_check_found_the_repository_damaged
         (Failure::Repo(rpb::ErrorClass::AuthRevoked), false),
         (Failure::Repo(rpb::ErrorClass::LeaseHeld), false),
         (Failure::Repo(rpb::ErrorClass::Transient), false),
+        (Failure::Repo(rpb::ErrorClass::NotFound), true),
+        (Failure::Repo(rpb::ErrorClass::Integrity), true),
         (Failure::Unavailable, false),
         (Failure::Silent(LinkName::Drive), false),
         (Failure::Guard, false),
@@ -2118,4 +2120,138 @@ async fn the_pool_rule_has_an_exact_boundary_skips_a_resumed_target_and_names_di
     .unwrap();
     rig.host.set_pool(Some((100 * GIB, needed)));
     assert!(restore_start(&rig, 2, false).await.is_ok());
+}
+
+// ===== round 2 ===================================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leftover_job_record_of_a_finished_job_does_not_overwrite_its_real_history_entry() {
+    // R2-M1: the backup succeeds and is recorded, but its snapshot cannot be deleted, so
+    // job.json stays. The next admission cleans it; the first job's entry must survive.
+    let rig = Rig::ready().await;
+    rig.worker(backup_ok);
+    rig.host
+        .fail_always("delete_snapshot", HostError::Failed("Incus is down".into()));
+    let id = job_id_of(run(&rig, gw()).await.unwrap());
+    finished(&rig, rpb::JobKind::Backup).await;
+    rig.until("the slot to be free", || {
+        rig.runner.current("main").is_none()
+    })
+    .await;
+    assert!(rig.desktop_dir().join("job.json").exists(), "a leftover");
+    rig.host.clear_failure("delete_snapshot");
+    rig.worker(restore_ok);
+    cmds::verify_backup(
+        &rig.runner,
+        &mut gw(),
+        pb::VerifyBackupRequest {
+            desktop_id: "main".into(),
+            read_data_percent: 0,
+        },
+    )
+    .await
+    .unwrap();
+    finished(&rig, rpb::JobKind::Check).await;
+    // The admission cleaned the leftover (the snapshot is gone) ...
+    assert!(rig.host.snapshots("hx-main").is_empty());
+    // ... and the backup's real outcome is intact, not an INTERNAL "interrupted" one.
+    let h = rig.runner.history("main");
+    let e = h.of_kind(rpb::JobKind::Backup).unwrap();
+    assert_eq!(e.job_id, hex(&id));
+    assert!(e.ok && e.recorded && e.failure.is_none(), "{e:?}");
+    assert_eq!((e.files_new, e.warnings), (5, 3));
+    assert!(!rig.audit().contains("interrupted by a restart"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_restore_whose_target_is_gone_does_not_claim_a_kept_target() {
+    // R2-L1: the record says resumable, but recovery found no target of ours to keep.
+    let rig = Rig::raw();
+    let j = JobId::from_bytes([7; 16]).unwrap();
+    leftover(
+        &rig,
+        rpb::JobKind::Restore,
+        j,
+        Some(hex(&[3u8; 32])),
+        Some("hx-restore-aaaa"),
+    );
+    assert!(rig.runner.recover().await.complete);
+    let e = rig
+        .runner
+        .history("main")
+        .of_kind(rpb::JobKind::Restore)
+        .cloned()
+        .unwrap();
+    assert!(!e.ok && !e.target_kept, "{e:?}");
+    let s = restore_status_as(&rig, gw(), 0).await;
+    assert_eq!(s.state, pb::RestoreState::None as i32);
+    assert!(s.kept.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_whose_data_read_meets_a_missing_pack_raises_check_failed() {
+    // SEC-L3: the Drive session fails with NOT_FOUND during the data read.
+    let rig = Rig::ready().await;
+    let pack = [9u8; 32];
+    rig.drive.put(T::Pack, &pack, &body(2_000_000, 4));
+    rig.drive.knobs.lock().unwrap().fail_reads = Some((0, rpb::ErrorClass::NotFound));
+    rig.worker(move |w| {
+        w.request(rpb::repo_request::Op::ReadFull(rpb::ReadFull {
+            object_type: T::Pack as i32,
+            id: Bytes::copy_from_slice(&pack),
+        }));
+        w.wait_cancel();
+        w.finish_err(rpb::WorkerError::Cancelled);
+    });
+    cmds::verify_backup(
+        &rig.runner,
+        &mut gw(),
+        pb::VerifyBackupRequest {
+            desktop_id: "main".into(),
+            read_data_percent: 100,
+        },
+    )
+    .await
+    .unwrap();
+    finished(&rig, rpb::JobKind::Check).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let e = rig
+        .runner
+        .history("main")
+        .of_kind(rpb::JobKind::Check)
+        .cloned()
+        .unwrap();
+    assert_eq!(e.repo_class.as_deref(), Some("NOT_FOUND"), "{e:?}");
+    let n = rig
+        .env
+        .alerts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|a| a.kind == AlertKind::CheckFailed)
+        .count();
+    assert_eq!(n, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_history_is_audited_once_even_when_jobs_write_before_anything_reads_it() {
+    let rig = Rig::ready().await;
+    std::fs::create_dir_all(rig.desktop_dir()).unwrap();
+    std::fs::write(rig.desktop_dir().join("history.json"), "{ corrupt").unwrap();
+    let fresh = hx_agent::privd::backup::runner::JobRunner::new(
+        rig.cfg.clone(),
+        rig.host.clone(),
+        rig.env.clone(),
+        rig.mono.clone(),
+    );
+    assert!(fresh.recover().await.complete);
+    for _ in 0..2 {
+        rig.worker(backup_ok);
+        let h = fresh.start(rig.backup_request()).await.unwrap();
+        rig.outcome(&h).await;
+    }
+    assert_eq!(
+        rig.audit().matches("cannot be read and is ignored").count(),
+        1
+    );
 }

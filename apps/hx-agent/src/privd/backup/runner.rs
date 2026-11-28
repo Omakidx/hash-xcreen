@@ -458,7 +458,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         }
         .recover_all()
         .await;
-        self.note_interrupted(&rep);
+        self.note_interrupted(&rep, None);
         let failures: std::collections::BTreeSet<String> = rep.failures.iter().cloned().collect();
         let summary = format!(
             "{} helper(s), {} socket(s), {} snapshot(s), {} target(s) deleted, {} kept, {} record(s) cleared",
@@ -527,7 +527,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         }
         .recover_blocked(desktop)
         .await;
-        self.note_interrupted(&rep);
+        self.note_interrupted(&rep, None);
         match rep.blocked.get(desktop) {
             Some(why) => Err(why.clone()),
             None => Ok(rep),
@@ -621,12 +621,27 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
     pub async fn teardown_cleanup(&self, desktops: &[String], all: bool) -> RecoveryReport {
         let i = &self.inner;
         {
-            let mut g = lock(&i.generations);
-            if all {
-                g.0 += 1;
+            // Under the history write lock: a write that already passed its generation check
+            // finishes first, and nothing can recreate the file after it is removed here.
+            let _io = lock(&i.history_io);
+            {
+                let mut g = lock(&i.generations);
+                if all {
+                    g.0 += 1;
+                }
+                for d in desktops {
+                    *g.1.entry(d.clone()).or_insert(0) += 1;
+                }
             }
-            for d in desktops {
-                *g.1.entry(d.clone()).or_insert(0) += 1;
+            let mut gone: Vec<String> = desktops.to_vec();
+            if all {
+                gone.extend(i.env.desktops());
+            }
+            for d in &gone {
+                if let Ok(p) = i.dirs.history_path(d) {
+                    let _ = remove_record(&p);
+                }
+                lock(&i.history).remove(d);
             }
         }
         let mut jobs = Vec::new();
@@ -811,7 +826,17 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
             return None;
         }
         let cached = lock(&i.history).get(desktop).cloned();
-        let mut h = cached.unwrap_or_else(|| self.load_history(desktop));
+        let mut h = match cached {
+            Some(h) => h,
+            None => {
+                // Cached at once, so an unreadable file is audited once, not at each write.
+                let loaded = self.load_history(desktop);
+                lock(&i.history)
+                    .entry(desktop.to_string())
+                    .or_insert_with(|| loaded.clone());
+                loaded
+            }
+        };
         h.record(entry, read_data_percent);
         match i.dirs.history_path(desktop) {
             Ok(p) => {
@@ -850,12 +875,22 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
 
     /// Jobs that a restart of privd killed (their `job.json` was found by crash recovery) get a
     /// failed history entry, so that `BackupStatus` can report them (ipc.md section 35).
-    fn note_interrupted(&self, rep: &RecoveryReport) {
+    fn note_interrupted(&self, rep: &RecoveryReport, generation: Option<(u64, u64)>) {
         let i = &self.inner;
-        for (desktop, r) in &rep.interrupted {
+        for (desktop, r, kept) in &rep.interrupted {
             let Some(kind) = super::slot::parse_kind(&r.kind) else {
                 continue;
             };
+            // A `job.json` is also left by a job that finished and whose cleanup failed: it
+            // has its real entry already, which must not be overwritten.
+            if self
+                .history(desktop)
+                .last
+                .iter()
+                .any(|e| e.job_id == r.job_id)
+            {
+                continue;
+            }
             let entry = HistoryEntry {
                 kind: kind_name(kind).to_string(),
                 job_id: r.job_id.clone(),
@@ -874,9 +909,9 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
                 bytes_added: 0,
                 warnings: 0,
                 transfer_bytes: 0,
-                target_kept: r.resumable && r.target.is_some(),
+                target_kept: *kept,
             };
-            let g = self.generation(desktop);
+            let g = generation.unwrap_or_else(|| self.generation(desktop));
             self.write_history(desktop, g, entry, None);
             i.env.audit(&format!(
                 "backup recovery: {desktop}: the {} job {} was interrupted by a restart",
@@ -935,6 +970,9 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
     pub async fn start(&self, mut req: JobRequest) -> Result<JobHandle, StartError> {
         let i = &self.inner;
         let desktop = req.desktop_id.clone();
+        // Before anything of the admission: a teardown from here on stops this job (and the
+        // history of its admission-time recovery) from writing the desktop's history.
+        let generation = self.generation(&desktop);
         if !lock(&i.recovery).done {
             return Err(StartError::Recovering);
         }
@@ -993,7 +1031,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
             }
             .recover_desktop(&desktop)
             .await;
-            self.note_interrupted(&rep);
+            self.note_interrupted(&rep, Some(generation));
             if !rep.complete {
                 return Err(StartError::Record(
                     "a job of this desktop left objects that cannot be removed yet".into(),
@@ -1302,7 +1340,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
             guard,
             reserved,
             resumable: record.resumable,
-            generation: self.generation(&desktop),
+            generation,
         };
         let handle = JobHandle {
             job_id: job.hex(),
@@ -1742,8 +1780,10 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
             _ => None,
         };
         let runner = JobRunner { inner: i.clone() };
-        // The slow part (the write and its fsync) is done first; what follows is quick, so a
-        // caller that sees the job finished finds the slot free a moment later.
+        // The slow part (the write and its fsync) is done first. What follows (publish, `last`,
+        // removing `active`, releasing the slot) is a few separate quick steps, not one atomic
+        // one: this narrows, and does not close, the window in which a caller that sees the job
+        // in `last` still finds the slot held (JOB_RUNNING).
         let staged = runner.stage_history(
             &desktop,
             generation,
@@ -1781,6 +1821,8 @@ pub fn check_found_damage(f: &Failure) -> bool {
     matches!(
         f,
         Failure::WorkerFailed(WorkerError::Engine | WorkerError::Integrity)
+            // A data read that met a missing or bad pack ends the session with that class.
+            | Failure::Repo(ErrorClass::NotFound | ErrorClass::Integrity)
     )
 }
 

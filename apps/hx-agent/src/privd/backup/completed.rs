@@ -501,6 +501,11 @@ mod tests {
         // three weeks before were forgotten at once.
         let (r, burst_day) = burst_record();
         let days = regular_kept_days(&r, &Retention::EVERY_12H, burst_day);
+        // The burst's day has no regular backup, so the other 13 windows are the 13 most recent
+        // occupied ones: they reach the afternoon of day 14 (6.5 days back). Older days survive
+        // only through the weekly and monthly buckets (here days 6 and 13).
+        assert!(days.contains(&14), "{days:?}");
+        assert_eq!(days, [6, 13, 14, 15, 16, 17, 18, 19, 20]);
         // The burst window and the 12-hour window before it, then 12 windows back: the six
         // days before the burst day all keep a backup.
         for d in 15..21 {
@@ -520,6 +525,8 @@ mod tests {
     fn a_burst_of_backups_forgets_no_recent_day_every_24h() {
         let (r, burst_day) = burst_record();
         let days = regular_kept_days(&r, &Retention::EVERY_24H, burst_day);
+        // 7 daily buckets: the burst's day and the 6 before it; day 14 is the eighth.
+        assert!(!days.contains(&14), "{days:?}");
         for d in 15..21 {
             assert!(days.contains(&d), "day {d} lost its backups: kept {days:?}");
         }
