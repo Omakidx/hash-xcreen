@@ -495,3 +495,32 @@ async fn set_client_presence_is_class_a_per_desktop_rate_limited_and_not_counted
     h.clock.advance_secs(3_601);
     ok(call(&h, Role::Gateway, presence_on("main", false)).await);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn made_up_desktop_ids_make_no_buckets_and_their_audit_lines_are_throttled() {
+    let h = Harness::start(me());
+    ready(&h).await;
+    let keys_before = h.daemon.limiter_keys();
+    let lines_before = h.audit.lines().len();
+    let (mut not_found, mut limited) = (0, 0);
+    for i in 0..5000 {
+        let r = call(&h, Role::Gateway, presence_on(&format!("u{i}"), true)).await;
+        match err(&r).code() {
+            ErrorCode::NotFound => not_found += 1,
+            ErrorCode::ResourceExhausted => limited += 1,
+            c => panic!("{c:?}"),
+        }
+    }
+    // They share one bucket per role and command: 120 a time, then the shared limit.
+    assert_eq!((not_found, limited), (120, 4880));
+    assert!(
+        h.daemon.limiter_keys() <= keys_before + 3,
+        "{} keys after {keys_before}",
+        h.daemon.limiter_keys()
+    );
+    // The audit log did not take 5000 lines: refusals and NOT_FOUND share the 5 a second.
+    let lines = h.audit.lines().len() - lines_before;
+    assert!(lines <= 20, "{lines} audit lines");
+    // A desktop privd manages keeps its own bucket.
+    ok(call(&h, Role::Gateway, presence_on("main", true)).await);
+}

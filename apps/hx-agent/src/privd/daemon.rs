@@ -650,11 +650,13 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
             matches!(
                 e.code,
                 ErrorCode::PermissionDenied
+                    | ErrorCode::NotFound
                     | ErrorCode::InvalidArgument
                     | ErrorCode::ResourceExhausted
                     | ErrorCode::FailedPrecondition
             )
         });
+        // (`NOT_FOUND` counts: a Gateway that asks for desktops that do not exist is probing.)
         // A Gateway that keeps provoking refusals must not be able to grow the audit log or the
         // journal at will: at most 5 refusal lines a second, the rest are counted and summarised.
         if self.audit_slot(ctx.role, refusal) {
@@ -693,6 +695,11 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
                 error_response(request_id, &e)
             }
         }
+    }
+
+    /// How many keys the rate limiter holds (tests: it must stay bounded).
+    pub fn limiter_keys(&self) -> usize {
+        lock(&self.limiter).key_count()
     }
 
     /// Whether a request's audit line is written. Only refusals of a Gateway are limited (5 a
@@ -819,10 +826,15 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
         }
         if let Some(rule) = auth::rate_rule(cmd) {
             let key = if rule.per_desktop {
-                format!(
-                    "{role_name}:{name}:{}",
-                    auth::desktop_of(cmd).unwrap_or_default()
-                )
+                // An id privd does not manage gets no bucket of its own (each would live for
+                // the window and the map would grow with every made-up id): all of them share
+                // one per role and command.
+                let id = auth::desktop_of(cmd).unwrap_or_default();
+                if self.read_state(|st| st.desktops.contains_key(id)) {
+                    format!("{role_name}:{name}:{id}")
+                } else {
+                    format!("{role_name}:{name}:unknown")
+                }
             } else {
                 format!("{role_name}:{name}")
             };

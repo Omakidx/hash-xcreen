@@ -205,6 +205,11 @@ impl Limiter {
         None
     }
 
+    /// How many window keys are held.
+    pub fn key_count(&self) -> usize {
+        self.windows.len()
+    }
+
     fn take(&mut self, key: &str) {
         let now = self.clock.unix_ms();
         self.windows
