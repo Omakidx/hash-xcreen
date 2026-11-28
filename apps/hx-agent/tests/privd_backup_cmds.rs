@@ -15,6 +15,7 @@ use hx_agent::privd::CmdError;
 use hx_agent::privd::backup::completed::{
     CompletedBackup, CompletedRecord, Retention, forget_list,
 };
+use hx_agent::privd::backup::host::HostError;
 use hx_agent::privd::backup::runner::StartError;
 use hx_agent::privd::backup::slot::{Backoff, BackoffReason, BackupDirs, ResumeRecord};
 use hx_agent::privd::backup::{AlertKind, BackupEnv};
@@ -354,10 +355,11 @@ async fn the_last_job_of_each_kind_is_kept_newest_first_and_a_failure_names_its_
     assert!(o.counters.is_none() && o.snapshot_id.is_empty());
     // A failed check does not count as a verification.
     assert_eq!(s.last_verified_unix, 0);
-    // AUTH_REVOKED set the flag, and a failed CHECK raised its own alert and no back-off.
+    // AUTH_REVOKED set the flag; the repository was not found damaged, so no CHECK_FAILED, and
+    // no back-off either.
     assert!(rig.env.has_flag(None, Flag::DriveReconnect));
     let alerts = rig.env.alerts.lock().unwrap().clone();
-    assert!(alerts.iter().any(|a| a.kind == AlertKind::CheckFailed));
+    assert!(!alerts.iter().any(|a| a.kind == AlertKind::CheckFailed));
     assert_eq!(s.backoff_until_unix, 0);
 }
 
@@ -1545,6 +1547,18 @@ async fn the_error_table_of_section_6_14_maps_every_refusal_of_the_runner() {
             assert!(!got.message.contains(leak), "{name}: {}", got.message);
         }
     }
+    // The messages tell the caller what is going on.
+    assert!(
+        map(StartError::Busy)
+            .message
+            .contains("admission or a discard")
+    );
+    assert!(map(StartError::RelayBusy).message.contains("relay"));
+    assert!(
+        map(StartError::DiskFullDiscard)
+            .message
+            .contains("DiscardRestore")
+    );
     // A back-off that is far away does not overflow the retry advice, and one that has passed
     // advises 0.
     let far = map(StartError::Backoff {
@@ -1553,4 +1567,555 @@ async fn the_error_table_of_section_6_14_maps_every_refusal_of_the_runner() {
     assert_eq!(far.retry_after_ms, u32::MAX);
     let gone = map(StartError::Backoff { until_unix: 1 });
     assert_eq!(gone.retry_after_ms, 0);
+}
+
+// ===== review of W5b-1 ===========================================================================
+
+fn cancel_req() -> pb::BackupCancelRequest {
+    pb::BackupCancelRequest {
+        desktop_id: "main".into(),
+        job_id: Bytes::new(),
+    }
+}
+
+async fn in_state(rig: &Rig, state: hx_agent::privd::backup::JobState) {
+    rig.until("the job state", || {
+        rig.runner.current("main").is_some_and(|s| s.state == state)
+    })
+    .await;
+}
+
+async fn restore_recorded(rig: &Rig, job: &[u8]) {
+    rig.until("the restore's history entry", || {
+        rig.runner
+            .history("main")
+            .of_kind(rpb::JobKind::Restore)
+            .is_some_and(|e| e.job_id == hex(job))
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumable_restore_that_failed_or_was_cancelled_still_reports_its_kept_target() {
+    // C-M1: target_kept came from the success only.
+    let rig = Rig::ready().await;
+    seed(&rig, &[(1, 100, GIB)]);
+    let gate = Arc::new(AtomicBool::new(false));
+    rig.worker(gated(gate, restore_ok));
+    restore_start(&rig, 1, false).await.unwrap();
+    in_state(&rig, hx_agent::privd::backup::JobState::Running).await;
+    cmds::backup_cancel(&rig.runner, &mut gw(), cancel_req())
+        .await
+        .unwrap();
+    finished(&rig, rpb::JobKind::Restore).await;
+    let s = status_as(&rig, gw(), 0).await;
+    let o = s.last[0].outcome.as_ref().unwrap();
+    assert!(!o.ok && o.target_kept, "cancelled: {o:?}");
+    let r = restore_status_as(&rig, gw(), 0).await;
+    assert!(r.last.unwrap().outcome.unwrap().target_kept);
+    // Failed by the worker (a resume of the same snapshot).
+    rig.worker(|w| w.finish_err(rpb::WorkerError::TargetUnwritable));
+    let R::RestoreStart(r) = restore_start(&rig, 1, false).await.unwrap() else {
+        panic!()
+    };
+    restore_recorded(&rig, &r.job_id).await;
+    let s = status_as(&rig, gw(), 0).await;
+    let o = s.last[0].outcome.as_ref().unwrap();
+    assert!(!o.ok && o.target_kept, "failed: {o:?}");
+    let r = restore_status_as(&rig, gw(), 0).await;
+    assert!(r.last.unwrap().outcome.unwrap().target_kept);
+    // A drill that failed keeps nothing.
+    rig.runner.discard_resume("main").await.unwrap();
+    rig.worker(|w| w.finish_err(rpb::WorkerError::TargetUnwritable));
+    let R::RestoreStart(d) = restore_start(&rig, 1, true).await.unwrap() else {
+        panic!()
+    };
+    restore_recorded(&rig, &d.job_id).await;
+    let s = status_as(&rig, gw(), 0).await;
+    assert!(!s.last[0].outcome.as_ref().unwrap().target_kept);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn completed_is_true_only_when_the_latest_restore_that_touched_the_target_succeeded() {
+    // C-L5.
+    let rig = Rig::ready().await;
+    seed(&rig, &[(1, 100, GIB)]);
+    rig.worker(restore_ok);
+    restore_start(&rig, 1, false).await.unwrap();
+    finished(&rig, rpb::JobKind::Restore).await;
+    let kept = |s: pb::RestoreStatusResult| s.kept.unwrap().completed;
+    assert_eq!(kept(restore_status_as(&rig, gw(), 0).await), Some(true));
+    // A resume starts: the earlier success says nothing about the target any more.
+    let gate = Arc::new(AtomicBool::new(false));
+    rig.worker(gated(gate, restore_ok));
+    restore_start(&rig, 1, false).await.unwrap();
+    in_state(&rig, hx_agent::privd::backup::JobState::Running).await;
+    let s = restore_status_as(&rig, gw(), 0).await;
+    assert_eq!(s.state, pb::RestoreState::Running as i32);
+    assert_eq!(kept(s), None, "a running resume invalidates the success");
+    // It is cancelled: false, not the stale success.
+    cmds::backup_cancel(&rig.runner, &mut gw(), cancel_req())
+        .await
+        .unwrap();
+    rig.until("the cancelled resume", || {
+        rig.runner
+            .history("main")
+            .of_kind(rpb::JobKind::Restore)
+            .is_some_and(|e| !e.ok)
+    })
+    .await;
+    assert_eq!(kept(restore_status_as(&rig, gw(), 0).await), Some(false));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_job_filter_works_on_a_running_job_with_and_without_a_watch() {
+    // C-L1 and the test gap: a filter naming the running job, and one naming nothing.
+    let rig = Rig::ready().await;
+    let gate = Arc::new(AtomicBool::new(false));
+    rig.worker(gated(gate.clone(), backup_ok));
+    let id = job_id_of(run(&rig, gw()).await.unwrap());
+    let mut ctx = gw();
+    let R::BackupStatus(s) = cmds::backup_status(&rig.runner, &mut ctx, status_req(0, &id))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(s.current.unwrap().job_id.to_vec(), id);
+    let e = err_of(cmds::backup_status(&rig.runner, &mut ctx, status_req(0, &[4; 16])).await);
+    assert_eq!(e.code, ErrorCode::NotFound);
+    // With a watch: a wrong id is refused before any waiting, the right one is watched until
+    // its time is up.
+    let started = std::time::Instant::now();
+    let e = err_of(cmds::backup_status(&rig.runner, &mut ctx, status_req(30, &[4; 16])).await);
+    assert_eq!(e.code, ErrorCode::NotFound);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let R::BackupStatus(s) = cmds::backup_status(&rig.runner, &mut ctx, status_req(1, &id))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(s.watch_ended_by_time);
+    assert_eq!(s.current.unwrap().job_id.to_vec(), id);
+    // A watch on the job that then finishes ends with it, and the finished job is in `last`.
+    let runner = rig.runner.clone();
+    let idc = id.clone();
+    let task =
+        tokio::spawn(
+            async move { cmds::backup_status(&runner, &mut gw(), status_req(60, &idc)).await },
+        );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    gate.store(true, Ordering::SeqCst);
+    let R::BackupStatus(s) = tokio::time::timeout(Duration::from_secs(20), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(!s.watch_ended_by_time);
+    assert_eq!(s.last[0].job_id.to_vec(), id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn history_and_last_are_written_before_a_watcher_can_see_finished() {
+    // Deterministic: the order is what is asserted, at the moment FINISHED is observed.
+    let rig = Rig::ready().await;
+    let gate = Arc::new(AtomicBool::new(false));
+    rig.worker(gated(gate.clone(), backup_ok));
+    let id = job_id_of(run(&rig, gw()).await.unwrap());
+    let (_, _, mut rx) = rig.runner.watch("main").unwrap();
+    gate.store(true, Ordering::SeqCst);
+    loop {
+        let done = rx.borrow_and_update().outcome.is_some();
+        if done {
+            break;
+        }
+        tokio::time::timeout(Duration::from_secs(20), rx.changed())
+            .await
+            .expect("the job finishes")
+            .unwrap();
+    }
+    assert!(
+        rig.runner
+            .history("main")
+            .of_kind(rpb::JobKind::Backup)
+            .is_some_and(|e| e.job_id == hex(&id)),
+        "history was not written before FINISHED"
+    );
+    assert_eq!(rig.runner.status("main").unwrap().job_id, hex(&id));
+    assert!(
+        rig.runner.current("main").is_none(),
+        "the job already left `active`"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_job_that_is_cleaning_up_reports_nothing_cancelled() {
+    // N1.
+    let rig = Rig::ready().await;
+    rig.worker(backup_ok);
+    rig.host.set_delete_delay_ms(1500);
+    let id = job_id_of(run(&rig, gw()).await.unwrap());
+    in_state(&rig, hx_agent::privd::backup::JobState::CleaningUp).await;
+    let R::BackupCancel(c) = cmds::backup_cancel(&rig.runner, &mut gw(), cancel_req())
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(!c.cancelled);
+    assert_eq!(c.job_id.to_vec(), id);
+    assert_eq!(c.kind, pb::BackupJobKind::Backup as i32);
+    assert!(!rig.audit().contains("cancel requested"));
+    finished(&rig, rpb::JobKind::Backup).await;
+    let s = status_as(&rig, gw(), 0).await;
+    assert!(s.last[0].outcome.as_ref().unwrap().ok);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discard_restore_waits_for_crash_recovery_like_a_job() {
+    // C-L3: recovery owns a kept target until it has looked at everything.
+    let rig = Rig::raw_with(&["main", "other"]);
+    keep_target(&rig, 1, "hx-restore-aaaa");
+    let discard = |rig: &Rig| {
+        let runner = rig.runner.clone();
+        async move {
+            cmds::discard_restore(
+                &runner,
+                &mut gw(),
+                pb::DiscardRestoreRequest {
+                    desktop_id: "main".into(),
+                },
+            )
+            .await
+        }
+    };
+    let e = err_of(discard(&rig).await);
+    assert_eq!(
+        (e.code, e.detail, e.retryable, e.retry_after_ms),
+        (
+            ErrorCode::Unavailable,
+            ErrorDetail::BackupRecovering,
+            true,
+            5_000
+        )
+    );
+    assert_eq!(rig.host.targets().len(), 1, "nothing was deleted");
+    // Recovery done, but this desktop's own cleanup is blocked: refused like a job.
+    rig.host.add_snapshot("hx-main", "hx-backup-old");
+    rig.host
+        .fail_always("delete_snapshot", HostError::Failed("Incus is down".into()));
+    assert!(rig.runner.recover().await.complete);
+    assert!(rig.runner.recovery_state().blocked.contains_key("main"));
+    let e = err_of(discard(&rig).await);
+    assert_eq!(
+        (e.code, e.detail, e.retryable, e.retry_after_ms),
+        (
+            ErrorCode::FailedPrecondition,
+            ErrorDetail::BackupRecovering,
+            true,
+            10_000
+        )
+    );
+    assert_eq!(rig.host.targets().len(), 1);
+    // Healthy again: it discards.
+    rig.host.clear_failure("delete_snapshot");
+    rig.runner.recover().await;
+    assert!(matches!(
+        discard(&rig).await.unwrap(),
+        R::DiscardRestore(d) if d.discarded
+    ));
+}
+
+fn leftover(
+    rig: &Rig,
+    kind: rpb::JobKind,
+    j: JobId,
+    snapshot_id: Option<String>,
+    target: Option<&str>,
+) {
+    use hx_agent::privd::backup::slot::{FORMAT, JobRecord, kind_name};
+    let d = dirs(rig);
+    d.ensure_desktop_dir("main").unwrap();
+    JobRecord {
+        format: FORMAT,
+        job_id: j.hex(),
+        kind: kind_name(kind).into(),
+        desktop_id: "main".into(),
+        started_unix: 1_799_999_000,
+        helper: j.helper_name().to_string(),
+        snapshot: (kind == rpb::JobKind::Backup)
+            .then(|| "hx-backup-20261127T030000Z-ab12".to_string()),
+        snapshot_id,
+        target: target.map(str::to_string),
+        target_job: target.map(|_| j.hex()),
+        resumable: target.is_some(),
+    }
+    .store(&d.job_path("main").unwrap())
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_killed_by_a_restart_gets_a_failed_history_entry_from_crash_recovery() {
+    // C-L4.
+    let rig = Rig::raw();
+    let j = JobId::from_bytes([5; 16]).unwrap();
+    leftover(&rig, rpb::JobKind::Backup, j, None, None);
+    assert!(rig.runner.recover().await.complete);
+    let h = rig.runner.history("main");
+    let e = h.of_kind(rpb::JobKind::Backup).expect("a history entry");
+    assert!(!e.ok && e.failure.as_deref() == Some("INTERNAL"));
+    assert_eq!(e.job_id, j.hex());
+    assert_eq!(
+        (e.started_unix, e.finished_unix),
+        (1_799_999_000, 1_800_000_000)
+    );
+    // BackupStatus{job_id} reports it, and it is on disk for the next restart.
+    let mut ctx = gw();
+    let R::BackupStatus(s) = cmds::backup_status(&rig.runner, &mut ctx, status_req(0, &[5; 16]))
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let o = s.last[0].outcome.as_ref().unwrap();
+    assert!(!o.ok && o.failure == pb::BackupFailure::Internal as i32);
+    assert!(rig.desktop_dir().join("history.json").exists());
+    assert!(rig.audit().contains("was interrupted by a restart"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_killed_by_a_restart_reports_its_snapshot_and_its_kept_target() {
+    let rig = Rig::raw();
+    let j = JobId::from_bytes([6; 16]).unwrap();
+    rig.host.add_target("hx-restore-aaaa", Some(j));
+    leftover(
+        &rig,
+        rpb::JobKind::Restore,
+        j,
+        Some(hex(&[3u8; 32])),
+        Some("hx-restore-aaaa"),
+    );
+    assert!(rig.runner.recover().await.complete);
+    let e = rig
+        .runner
+        .history("main")
+        .of_kind(rpb::JobKind::Restore)
+        .cloned()
+        .unwrap();
+    assert!(!e.ok && e.target_kept);
+    assert_eq!(e.snapshot(), Some([3u8; 32]));
+    // Recovery recorded the kept target, and the interrupted restore says it failed.
+    let s = restore_status_as(&rig, gw(), 0).await;
+    assert_eq!(s.state, pb::RestoreState::Kept as i32);
+    assert_eq!(s.kept.unwrap().completed, Some(false));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_that_finishes_after_its_desktop_was_torn_down_writes_no_history() {
+    // C-L7: a job that outlives teardown must not bring history.json back.
+    let rig = Rig::ready().await;
+    let gate = Arc::new(AtomicBool::new(false));
+    // The worker ignores the cancel until the gate opens.
+    let g2 = gate.clone();
+    rig.worker(move |w| {
+        w.poll_every(Duration::from_millis(10));
+        while !g2.load(Ordering::SeqCst) {
+            if w.pump().is_err() {
+                return;
+            }
+        }
+        backup_ok(w);
+    });
+    run(&rig, gw()).await.unwrap();
+    in_state(&rig, hx_agent::privd::backup::JobState::Running).await;
+    let runner = rig.runner.clone();
+    let td =
+        tokio::spawn(async move { runner.teardown_cleanup(&["main".to_string()], false).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The teardown's wait (60 s on the manual clock) runs out, the helper is force-stopped.
+    rig.advance(120_000, 10_000).await;
+    td.await.unwrap();
+    gate.store(true, Ordering::SeqCst);
+    rig.until("the job to leave the runner", || {
+        rig.runner.current("main").is_none()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!rig.desktop_dir().join("history.json").exists());
+    assert!(rig.runner.history("main").last.is_empty());
+    assert!(rig.runner.status("main").is_none());
+    // A job of the desktop created again afterwards writes its history as usual.
+    rig.worker(backup_ok);
+    run(&rig, gw()).await.unwrap();
+    finished(&rig, rpb::JobKind::Backup).await;
+    assert!(rig.desktop_dir().join("history.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_failed_is_raised_only_when_the_check_found_the_repository_damaged() {
+    // C-L9.
+    use hx_agent::privd::backup::runner::check_found_damage;
+    use hx_agent::privd::backup::{Failure, LinkName};
+    for (f, damaged) in [
+        (Failure::WorkerFailed(rpb::WorkerError::Engine), true),
+        (Failure::WorkerFailed(rpb::WorkerError::Integrity), true),
+        (
+            Failure::WorkerFailed(rpb::WorkerError::WrongPassword),
+            false,
+        ),
+        (Failure::Cancelled, false),
+        (Failure::Deadline, false),
+        (Failure::Repo(rpb::ErrorClass::AuthRevoked), false),
+        (Failure::Repo(rpb::ErrorClass::LeaseHeld), false),
+        (Failure::Repo(rpb::ErrorClass::Transient), false),
+        (Failure::Unavailable, false),
+        (Failure::Silent(LinkName::Drive), false),
+        (Failure::Guard, false),
+        (Failure::HelperFailed("x".into()), false),
+        (Failure::PolicyDenied, false),
+        (Failure::Integrity, false),
+    ] {
+        assert_eq!(check_found_damage(&f), damaged, "{f:?}");
+    }
+    // End to end: a worker that reports ENGINE raises it; a revoked token raises DRIVE_RECONNECT
+    // and no CHECK_FAILED.
+    let rig = Rig::ready().await;
+    rig.worker(|w| w.finish_err(rpb::WorkerError::Engine));
+    let verify = |rig: &Rig| {
+        let runner = rig.runner.clone();
+        async move {
+            cmds::verify_backup(
+                &runner,
+                &mut gw(),
+                pb::VerifyBackupRequest {
+                    desktop_id: "main".into(),
+                    read_data_percent: 0,
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+    verify(&rig).await;
+    rig.until("the failed check", || {
+        rig.runner
+            .history("main")
+            .of_kind(rpb::JobKind::Check)
+            .is_some_and(|e| !e.ok)
+    })
+    .await;
+    let n = |rig: &Rig| {
+        rig.env
+            .alerts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| a.kind == AlertKind::CheckFailed)
+            .count()
+    };
+    assert_eq!(n(&rig), 1);
+    rig.drive.knobs.lock().unwrap().open_error = Some(rpb::ErrorClass::AuthRevoked);
+    verify(&rig).await;
+    rig.until("the revoked check", || {
+        rig.env.has_flag(None, Flag::DriveReconnect)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(n(&rig), 1, "a revoked token is not a damaged repository");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recorded_is_false_when_the_backup_was_already_in_the_record() {
+    // I4: the worker writes the snapshot whose id is the hash of this body; it is already
+    // recorded (as by an earlier job), so add() skips it and `recorded` must say so.
+    let rig = Rig::ready().await;
+    let snap = sha(&body(100, 9));
+    seed(&rig, &[(2, 5, 0)]);
+    let d = dirs(&rig);
+    let mut rec = CompletedRecord::load(&d.completed_path("main").unwrap()).unwrap();
+    rec.add(CompletedBackup {
+        snapshot_id: hex(&snap),
+        job_id: hex(&[1; 16]),
+        time_unix: 5,
+        files_new: 0,
+        files_changed: 0,
+        files_unmodified: 0,
+        bytes_processed: 0,
+        bytes_added: 0,
+        warnings: 0,
+    });
+    rec.store(&d.completed_path("main").unwrap()).unwrap();
+    rig.worker(backup_ok);
+    run(&rig, gw()).await.unwrap();
+    finished(&rig, rpb::JobKind::Backup).await;
+    let s = status_as(&rig, gw(), 0).await;
+    assert!(s.last[0].outcome.as_ref().unwrap().ok);
+    assert!(!s.last[0].outcome.as_ref().unwrap().recorded);
+    assert_eq!(s.backups_recorded, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pool_rule_has_an_exact_boundary_skips_a_resumed_target_and_names_discard_restore() {
+    // C-L2 and the test gaps.
+    let rig = Rig::ready().await;
+    seed(&rig, &[(1, 100, 10 * GIB), (2, 200, 10 * GIB)]);
+    rig.worker(restore_ok);
+    // 100 GiB pool: needed = 10 GiB + 15 GiB. free == needed passes, one byte less does not.
+    let needed = 25 * GIB;
+    rig.host.set_pool(Some((100 * GIB, needed - 1)));
+    let e = err_of(restore_start(&rig, 1, false).await);
+    assert_eq!(e.detail, ErrorDetail::Pool);
+    assert!(
+        !e.message.contains("DiscardRestore"),
+        "no kept target: {}",
+        e.message
+    );
+    rig.host.set_pool(Some((100 * GIB, needed)));
+    let R::RestoreStart(first) = restore_start(&rig, 1, false).await.unwrap() else {
+        panic!()
+    };
+    restore_recorded(&rig, &first.job_id).await;
+    assert_eq!(
+        rig.runner
+            .resume_point("main")
+            .unwrap()
+            .unwrap()
+            .snapshot_id,
+        hex(&[1u8; 32])
+    );
+    // A resumed target (same snapshot) has its space already: no pool rule at all.
+    rig.host.set_pool(Some((100 * GIB, 0)));
+    let R::RestoreStart(r) = restore_start(&rig, 1, false).await.unwrap() else {
+        panic!("the resume was refused by the pool rule")
+    };
+    assert!(r.resumed);
+    restore_recorded(&rig, &r.job_id).await;
+    // Another snapshot while the first one's target is kept and the pool is short: refused,
+    // nothing changed, and the message says what to do.
+    rig.host.set_pool(Some((100 * GIB, needed - 1)));
+    let before = rig.host.targets();
+    let e = err_of(restore_start(&rig, 2, false).await);
+    assert_eq!(
+        (e.code, e.detail),
+        (ErrorCode::ResourceExhausted, ErrorDetail::Pool)
+    );
+    assert!(e.message.contains("DiscardRestore"), "{}", e.message);
+    assert_eq!(rig.host.targets(), before, "a refused job changed nothing");
+    assert!(rig.runner.resume_point("main").unwrap().is_some());
+    // After DiscardRestore and with room, it starts.
+    cmds::discard_restore(
+        &rig.runner,
+        &mut gw(),
+        pb::DiscardRestoreRequest {
+            desktop_id: "main".into(),
+        },
+    )
+    .await
+    .unwrap();
+    rig.host.set_pool(Some((100 * GIB, needed)));
+    assert!(restore_start(&rig, 2, false).await.is_ok());
 }

@@ -217,7 +217,10 @@ async fn a_job_reserves_its_relay_slots_and_a_fifth_job_is_refused() {
     assert_eq!(rig.runner.relay_slots_free(), 0);
     let mut req = rig.backup_request();
     req.desktop_id = "d5".into();
-    assert_eq!(rig.runner.start(req).await.err().unwrap(), StartError::Busy);
+    assert_eq!(
+        rig.runner.start(req).await.err().unwrap(),
+        StartError::RelayBusy
+    );
     // The jobs that run are not starved by the refusal: cancel them all and the slots return.
     for h in &hs {
         h.cancel();
@@ -796,7 +799,8 @@ async fn a_job_that_does_not_fit_its_frame_is_refused_before_anything_exists_or_
         w.finish_ok(pb::JobResult::default());
     });
     let tight = Retention {
-        last: 0,
+        windows: 0,
+        window_secs: 43_200,
         daily: 0,
         weekly: 0,
         monthly: 0,

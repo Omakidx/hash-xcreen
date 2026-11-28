@@ -312,6 +312,9 @@ pub struct JobOutcome {
     pub recorded: bool,
     /// The snapshot a `RESTORE` restored.
     pub restore_snapshot: Option<[u8; 32]>,
+    /// A `RESTORE` left its target kept, whatever the result (a resumable restore keeps it on
+    /// failure and on cancel too).
+    pub target_kept: bool,
 }
 
 /// Where a job is.

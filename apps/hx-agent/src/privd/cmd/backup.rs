@@ -70,13 +70,23 @@ pub fn start_error<H: BackupHost, E: BackupEnv>(
             CmdError::precondition(ErrorDetail::Uninstalling, "an uninstall has begun")
         }
         StartError::UnknownDesktop => CmdError::not_found("unknown desktop"),
+        StartError::RelayBusy => retry(
+            CmdError::exhausted("the backup relay is busy with other desktops' jobs", 0)
+                .with_detail(ErrorDetail::JobRunning),
+            0,
+        ),
+        StartError::DiskFullDiscard => CmdError::exhausted(
+            "the storage pool has too little free space; discard the kept restore target first (DiscardRestore)",
+            0,
+        )
+        .with_detail(ErrorDetail::Pool),
         StartError::Busy => {
             let msg = match runner.current(desktop) {
                 Some(s) => format!(
                     "a {} job is already running for this desktop",
                     kind_name(s.kind)
                 ),
-                None => "the backup relay is busy with other jobs".to_string(),
+                None => "an admission or a discard of this desktop is in progress".to_string(),
             };
             retry(
                 CmdError::exhausted(msg, 0).with_detail(ErrorDetail::JobRunning),
@@ -453,6 +463,14 @@ pub async fn backup_cancel<H: BackupHost, E: BackupEnv>(
             kind: pb::BackupJobKind::Unspecified as i32,
         })),
         CancelOutcome::Mismatch => Err(CmdError::not_found("the active job is not that job")),
+        // Already cleaning up: it is ending anyway, nothing was cancelled and nothing is audited.
+        CancelOutcome::Ending { job_id, kind } => {
+            Ok(response::Result::BackupCancel(pb::BackupCancelResult {
+                cancelled: false,
+                job_id: bytes16(&job_id),
+                kind: kind_pb(kind) as i32,
+            }))
+        }
         CancelOutcome::Cancelled { job_id, kind } => {
             runner.env().audit(&format!(
                 "backup job {job_id} cancel requested by {}",
@@ -597,15 +615,18 @@ async fn watch<H: BackupHost, E: BackupEnv>(
     }
 }
 
-/// The running job, unless it is already in the history (it is finishing).
-fn current_of<H: BackupHost, E: BackupEnv>(
+/// The running job and the history, read in that order: a finishing job writes its history
+/// entry before it leaves the runner, so reading the running job first means a job that is in
+/// neither is not there at all. The running job is left out when it is already in the history
+/// (it is finishing).
+fn snapshot_of<H: BackupHost, E: BackupEnv>(
     runner: &JobRunner<H, E>,
     desktop: &str,
-    history: &History,
-) -> Option<JobStatus> {
-    runner
-        .current(desktop)
-        .filter(|s| !history.last.iter().any(|e| e.job_id == s.job_id))
+) -> (Option<JobStatus>, History) {
+    let current = runner.current(desktop);
+    let history = runner.history(desktop);
+    let current = current.filter(|s| !history.last.iter().any(|e| e.job_id == s.job_id));
+    (current, history)
 }
 
 /// `BackupStatus` (class R), with the watch of ipc.md section 6.14.
@@ -618,15 +639,14 @@ pub async fn backup_status<H: BackupHost, E: BackupEnv>(
     known(runner, desktop)?;
     let want = job_filter(&r.job_id)?;
     if let Some(w) = &want {
-        let history = runner.history(desktop);
-        let in_current = current_of(runner, desktop, &history).is_some_and(|s| &s.job_id == w);
+        let (current, history) = snapshot_of(runner, desktop);
+        let in_current = current.is_some_and(|s| &s.job_id == w);
         if !in_current && !history.last.iter().any(|e| &e.job_id == w) {
             return Err(CmdError::not_found("no such job"));
         }
     }
     let ended_by_time = watch(runner, ctx, desktop, want.as_deref(), None, r.watch_s).await?;
-    let history = runner.history(desktop);
-    let current = current_of(runner, desktop, &history);
+    let (current, history) = snapshot_of(runner, desktop);
     let (last_success_unix, backups_recorded) = match runner.completed(desktop) {
         Ok(rec) => (
             rec.backups.iter().map(|b| b.time_unix).max().unwrap_or(0),
@@ -675,9 +695,8 @@ pub async fn restore_status<H: BackupHost, E: BackupEnv>(
     known(runner, desktop)?;
     let want = job_filter(&r.job_id)?;
     if let Some(w) = &want {
-        let history = runner.history(desktop);
-        let running = current_of(runner, desktop, &history)
-            .is_some_and(|s| s.kind == JobKind::Restore && &s.job_id == w);
+        let (current, history) = snapshot_of(runner, desktop);
+        let running = current.is_some_and(|s| s.kind == JobKind::Restore && &s.job_id == w);
         let finished = history
             .of_kind(JobKind::Restore)
             .is_some_and(|e| &e.job_id == w);
@@ -694,8 +713,8 @@ pub async fn restore_status<H: BackupHost, E: BackupEnv>(
         r.watch_s,
     )
     .await?;
-    let history = runner.history(desktop);
-    let current = current_of(runner, desktop, &history).filter(|s| s.kind == JobKind::Restore);
+    let (current, history) = snapshot_of(runner, desktop);
+    let current = current.filter(|s| s.kind == JobKind::Restore);
     let kept = runner.resume_point(desktop).map_err(|e| {
         log::warn(&format!("resume.json of {desktop}: {e}"));
         CmdError::precondition(
@@ -715,7 +734,13 @@ pub async fn restore_status<H: BackupHost, E: BackupEnv>(
         let snapshot = parse_hex32(&k.snapshot_id);
         // Whether the last finished restore of this snapshot succeeded: known only when there
         // is one.
-        let completed = last.filter(|e| e.snapshot() == snapshot).map(|e| e.ok);
+        // A restore that is running now has touched the target since: an earlier success no
+        // longer says anything about it.
+        let completed = if current.is_some() {
+            None
+        } else {
+            last.filter(|e| e.snapshot() == snapshot).map(|e| e.ok)
+        };
         pb::RestorePoint {
             snapshot_id: snapshot
                 .map(|s| Bytes::copy_from_slice(&s))

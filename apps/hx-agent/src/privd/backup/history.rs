@@ -11,7 +11,7 @@ use std::path::Path;
 use hx_ipc::repo::pb::{ErrorClass, JobKind, WorkerError};
 use serde::{Deserialize, Serialize};
 
-use super::slot::{FORMAT, RecordError, hex, kind_name, parse_hex16, parse_hex32, parse_kind};
+use super::slot::{RecordError, hex, kind_name, parse_hex16, parse_hex32, parse_kind};
 use super::{Failure, JobOutcome};
 use crate::privd::state::write_atomic;
 
@@ -71,7 +71,7 @@ pub struct Verified {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct History {
-    /// Always [`FORMAT`].
+    /// Always [`HISTORY_FORMAT`].
     pub format: u32,
     /// The newest finished job of each kind.
     pub last: Vec<HistoryEntry>,
@@ -79,10 +79,14 @@ pub struct History {
     pub verified: Option<Verified>,
 }
 
+/// The format of `history.json`: its own number, because the file is a separate record that
+/// moves on its own (ipc.md section 35).
+pub const HISTORY_FORMAT: u32 = 1;
+
 impl Default for History {
     fn default() -> Self {
         Self {
-            format: FORMAT,
+            format: HISTORY_FORMAT,
             last: Vec::new(),
             verified: None,
         }
@@ -114,7 +118,7 @@ impl HistoryEntry {
             bytes_added: 0,
             warnings: 0,
             transfer_bytes: outcome.transfer_bytes,
-            target_kept: false,
+            target_kept: outcome.target_kept,
         };
         match &outcome.result {
             Ok(s) => {
@@ -128,7 +132,6 @@ impl HistoryEntry {
                 e.bytes_processed = r.bytes_processed;
                 e.bytes_added = r.bytes_added;
                 e.warnings = r.entries_unreadable;
-                e.target_kept = s.restore_target.is_some();
             }
             Err(f) => {
                 e.failure = Some(f.name().to_string());
@@ -199,7 +202,10 @@ impl History {
         };
         let h: Self =
             serde_json::from_slice(&bytes).map_err(|_| RecordError::Corrupt("history.json"))?;
-        if h.format != FORMAT || h.last.len() > 8 || !h.last.iter().all(HistoryEntry::well_formed) {
+        if h.format != HISTORY_FORMAT
+            || h.last.len() > 8
+            || !h.last.iter().all(HistoryEntry::well_formed)
+        {
             return Err(RecordError::Corrupt("history.json"));
         }
         Ok(h)
@@ -263,6 +269,7 @@ mod tests {
             finished_unix: t,
             recorded: true,
             restore_snapshot: None,
+            target_kept: false,
         }
     }
 

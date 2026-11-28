@@ -110,6 +110,14 @@ pub enum StartError {
     /// The pool has too little free space for a snapshot or for a fresh restore target.
     #[error("the storage pool has too little free space for this job")]
     DiskFull,
+    /// As [`StartError::DiskFull`], and a kept restore target of another snapshot still holds
+    /// space: `DiscardRestore` it first (a refused job changes nothing, so the runner does not
+    /// delete it to make room).
+    #[error("the storage pool has too little free space; discard the kept restore target first")]
+    DiskFullDiscard,
+    /// The relay budget is used by other desktops' jobs.
+    #[error("the backup relay is busy with other jobs")]
+    RelayBusy,
     /// `require_recorded_snapshot` was set and the snapshot is not one privd recorded.
     #[error("the snapshot is not one of the backups privd recorded")]
     UnknownSnapshot,
@@ -200,6 +208,7 @@ impl JobHandle {
                     finished_unix: 0,
                     recorded: false,
                     restore_snapshot: None,
+                    target_kept: false,
                 });
             }
         }
@@ -226,6 +235,11 @@ struct Inner<H: BackupHost, E: BackupEnv> {
     /// `history.json` of each desktop, loaded on first use and written through (ipc.md
     /// section 35).
     history: Mutex<HashMap<String, History>>,
+    /// Serialises the writes of `history.json` (the cache lock is not held across the fsync).
+    history_io: Mutex<()>,
+    /// Bumped by a teardown: a job that started before it must not write the history of a
+    /// desktop that was destroyed (per desktop, and for an uninstall of every desktop).
+    generations: Mutex<(u64, HashMap<String, u64>)>,
     /// The single source of truth for admission and for `recovery_state()`.
     recovery: Mutex<RecoveryState>,
     /// When each blocked desktop's cleanup last ran at an admission (monotonic ms).
@@ -282,6 +296,13 @@ pub enum CancelOutcome {
     },
     /// A job id was given and the active job has another.
     Mismatch,
+    /// The active job is already cleaning up or finished: nothing to cancel.
+    Ending {
+        /// The job, 32 hex digits.
+        job_id: String,
+        /// Its kind.
+        kind: JobKind,
+    },
 }
 
 /// Which failures end in which state of privd (ipc.md section 31, "Effects"); separated from the
@@ -391,6 +412,8 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
                 active: Mutex::new(HashMap::new()),
                 last: Mutex::new(HashMap::new()),
                 history: Mutex::new(HashMap::new()),
+                history_io: Mutex::new(()),
+                generations: Mutex::new((0, HashMap::new())),
                 recovery: Mutex::new(RecoveryState::default()),
                 retried_at: Mutex::new(HashMap::new()),
                 recovery_run: tokio::sync::Mutex::new(()),
@@ -435,6 +458,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         }
         .recover_all()
         .await;
+        self.note_interrupted(&rep);
         let failures: std::collections::BTreeSet<String> = rep.failures.iter().cloned().collect();
         let summary = format!(
             "{} helper(s), {} socket(s), {} snapshot(s), {} target(s) deleted, {} kept, {} record(s) cleared",
@@ -503,6 +527,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         }
         .recover_blocked(desktop)
         .await;
+        self.note_interrupted(&rep);
         match rep.blocked.get(desktop) {
             Some(why) => Err(why.clone()),
             None => Ok(rep),
@@ -565,6 +590,16 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         if !i.env.desktop_known(desktop) || !crate::privd::is_safe_desktop_id(desktop) {
             return Err(StartError::UnknownDesktop);
         }
+        // Crash recovery owns a kept target until it has looked at everything (ipc.md 6.14).
+        {
+            let st = lock(&i.recovery);
+            if !st.done {
+                return Err(StartError::Recovering);
+            }
+            if let Some(why) = st.blocked.get(desktop) {
+                return Err(StartError::DesktopBlocked(why.clone()));
+            }
+        }
         let _slot = i.slots.take(desktop).ok_or(StartError::Busy)?;
         let path = i
             .dirs
@@ -585,6 +620,15 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
     /// scope and the job and resume records of `desktops` (ipc.md section 35).
     pub async fn teardown_cleanup(&self, desktops: &[String], all: bool) -> RecoveryReport {
         let i = &self.inner;
+        {
+            let mut g = lock(&i.generations);
+            if all {
+                g.0 += 1;
+            }
+            for d in desktops {
+                *g.1.entry(d.clone()).or_insert(0) += 1;
+            }
+        }
         let mut jobs = Vec::new();
         let mut scoped = Vec::new();
         for (d, a) in lock(&i.active).iter() {
@@ -678,6 +722,19 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         match lock(&self.inner.active).get(desktop) {
             None => CancelOutcome::NoJob,
             Some(a) if job.is_some_and(|j| j != a.job_id) => CancelOutcome::Mismatch,
+            Some(a)
+                if {
+                    let s = a.status.borrow();
+                    s.state == JobState::CleaningUp
+                        || s.state == JobState::Finished
+                        || s.outcome.is_some()
+                } =>
+            {
+                CancelOutcome::Ending {
+                    job_id: a.job_id.clone(),
+                    kind: a.kind,
+                }
+            }
             Some(a) => {
                 a.cancel.cancel(CancelReason::Cancelled);
                 CancelOutcome::Cancelled {
@@ -731,23 +788,31 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         }
     }
 
-    /// Writes a finished job into the history (before its status reports `FINISHED`).
-    fn record_history(
+    /// The teardown generation of `desktop` (captured when a job starts).
+    fn generation(&self, desktop: &str) -> (u64, u64) {
+        let g = lock(&self.inner.generations);
+        (g.0, g.1.get(desktop).copied().unwrap_or(0))
+    }
+
+    /// Stages an entry: the new history is worked out from the cache and **written to disk**
+    /// (outside the cache lock, in order through `history_io`), and returned; the cache does not
+    /// change until [`JobRunner::publish_history`]. Nothing is staged for a desktop torn down
+    /// since `generation` was taken.
+    fn stage_history(
         &self,
         desktop: &str,
-        outcome: &JobOutcome,
-        started_unix: u64,
+        generation: (u64, u64),
+        entry: HistoryEntry,
         read_data_percent: Option<u32>,
-    ) {
+    ) -> Option<History> {
         let i = &self.inner;
-        let mut map = lock(&i.history);
-        let h = map
-            .entry(desktop.to_string())
-            .or_insert_with(|| self.load_history(desktop));
-        h.record(
-            HistoryEntry::from_outcome(outcome, started_unix),
-            read_data_percent,
-        );
+        let _io = lock(&i.history_io);
+        if self.generation(desktop) != generation {
+            return None;
+        }
+        let cached = lock(&i.history).get(desktop).cloned();
+        let mut h = cached.unwrap_or_else(|| self.load_history(desktop));
+        h.record(entry, read_data_percent);
         match i.dirs.history_path(desktop) {
             Ok(p) => {
                 if let Err(e) = h.store(&p) {
@@ -759,6 +824,64 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
             Err(e) => i.env.audit(&format!(
                 "backup: cannot write the history of {desktop}: {e}"
             )),
+        }
+        Some(h)
+    }
+
+    /// Makes a staged history visible (a quick step, so that the slow write is done before the
+    /// job leaves the runner and the slot is released right after).
+    fn publish_history(&self, desktop: &str, generation: (u64, u64), h: History) {
+        if self.generation(desktop) == generation {
+            lock(&self.inner.history).insert(desktop.to_string(), h);
+        }
+    }
+
+    fn write_history(
+        &self,
+        desktop: &str,
+        generation: (u64, u64),
+        entry: HistoryEntry,
+        read_data_percent: Option<u32>,
+    ) {
+        if let Some(h) = self.stage_history(desktop, generation, entry, read_data_percent) {
+            self.publish_history(desktop, generation, h);
+        }
+    }
+
+    /// Jobs that a restart of privd killed (their `job.json` was found by crash recovery) get a
+    /// failed history entry, so that `BackupStatus` can report them (ipc.md section 35).
+    fn note_interrupted(&self, rep: &RecoveryReport) {
+        let i = &self.inner;
+        for (desktop, r) in &rep.interrupted {
+            let Some(kind) = super::slot::parse_kind(&r.kind) else {
+                continue;
+            };
+            let entry = HistoryEntry {
+                kind: kind_name(kind).to_string(),
+                job_id: r.job_id.clone(),
+                started_unix: r.started_unix,
+                finished_unix: i.env.now_unix(),
+                ok: false,
+                failure: Some("INTERNAL".to_string()),
+                repo_class: None,
+                worker_error: None,
+                snapshot_id: r.snapshot_id.clone(),
+                recorded: false,
+                files_new: 0,
+                files_changed: 0,
+                files_unmodified: 0,
+                bytes_processed: 0,
+                bytes_added: 0,
+                warnings: 0,
+                transfer_bytes: 0,
+                target_kept: r.resumable && r.target.is_some(),
+            };
+            let g = self.generation(desktop);
+            self.write_history(desktop, g, entry, None);
+            i.env.audit(&format!(
+                "backup recovery: {desktop}: the {} job {} was interrupted by a restart",
+                r.kind, r.job_id
+            ));
         }
     }
 
@@ -829,7 +952,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
             .budget
             .clone()
             .try_acquire_many_owned(JOB_FRAME_SLOTS as u32)
-            .map_err(|_| StartError::Busy)?;
+            .map_err(|_| StartError::RelayBusy)?;
         // A desktop that crash recovery blocked: its cleanup is retried now, under the slot, at
         // most once every 10 s; the job is refused only if it still fails.
         let blocked = lock(&i.recovery).blocked.get(&desktop).cloned();
@@ -870,6 +993,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
             }
             .recover_desktop(&desktop)
             .await;
+            self.note_interrupted(&rep);
             if !rep.complete {
                 return Err(StartError::Record(
                     "a job of this desktop left objects that cannot be removed yet".into(),
@@ -1024,6 +1148,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
                 Some((total, free))
                     if free
                         >= bytes.saturating_add((2 * GIB).max(total.saturating_mul(15) / 100)) => {}
+                _ if discard_after.is_some() => return Err(StartError::DiskFullDiscard),
                 _ => return Err(StartError::DiskFull),
             }
         }
@@ -1177,6 +1302,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
             guard,
             reserved,
             resumable: record.resumable,
+            generation: self.generation(&desktop),
         };
         let handle = JobHandle {
             job_id: job.hex(),
@@ -1240,6 +1366,7 @@ struct JobTask<H: BackupHost, E: BackupEnv> {
     guard: SlotGuard,
     reserved: OwnedSemaphorePermit,
     resumable: bool,
+    generation: (u64, u64),
 }
 
 /// What the task made, so that cleanup knows what to remove.
@@ -1314,6 +1441,7 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
             target_job,
             snapshot_hex,
             resumable,
+            generation,
         } = self;
         let kind = spec.kind();
         let job_hex = job.hex();
@@ -1358,9 +1486,10 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
                     }
                 };
                 if let Some(e) = entry_from_result(&j2, env.now_unix(), r) {
-                    rec.add(e);
+                    // `recorded` says that privd added the backup, not that the call ran.
+                    let added = rec.add(e);
                     match rec.store(&path) {
-                        Ok(()) => recorded.store(true, Ordering::SeqCst),
+                        Ok(()) => recorded.store(added, Ordering::SeqCst),
                         Err(e) => {
                             env.audit(&format!("backup job {j2}: cannot record the backup: {e}"));
                         }
@@ -1533,7 +1662,7 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
         // check that was cancelled did not fail.
         if let Err(f) = &result
             && kind == JobKind::Check
-            && *f != Failure::Cancelled
+            && check_found_damage(f)
         {
             i.env.alert(&Alert {
                 kind: AlertKind::CheckFailed,
@@ -1594,7 +1723,7 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
             desktop_id: desktop.clone(),
             result: result.map(|r| JobSuccess {
                 result: r,
-                restore_target: kept_target,
+                restore_target: kept_target.clone(),
             }),
             permission_answers,
             peak_ctl_bytes,
@@ -1603,6 +1732,7 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
             finished_unix: i.env.now_unix(),
             recorded: recorded.load(Ordering::SeqCst),
             restore_snapshot: snapshot_hex.as_deref().and_then(parse_hex32),
+            target_kept: kept_target.is_some(),
         });
         // What `BackupStatus` shows is written before the job leaves `active` (a poller sees the
         // job in one place or the other) and before its status reports `FINISHED`.
@@ -1611,11 +1741,24 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
             JobSpec::Check { read_data_percent } => Some(*read_data_percent),
             _ => None,
         };
-        record_history(&i, &desktop, &outcome, started_unix, read_data_percent);
+        let runner = JobRunner { inner: i.clone() };
+        // The slow part (the write and its fsync) is done first; what follows is quick, so a
+        // caller that sees the job finished finds the slot free a moment later.
+        let staged = runner.stage_history(
+            &desktop,
+            generation,
+            HistoryEntry::from_outcome(&outcome, started_unix),
+            read_data_percent,
+        );
         let mut final_status = tx.borrow().clone();
         final_status.state = JobState::Finished;
         final_status.outcome = Some(outcome.clone());
-        lock(&i.last).insert(desktop.clone(), final_status);
+        if let Some(h) = staged {
+            runner.publish_history(&desktop, generation, h);
+        }
+        if self_generation(&i, &desktop) == generation {
+            lock(&i.last).insert(desktop.clone(), final_status);
+        }
         // The `active` entry goes before the slot is released, and only if it is this job's: a
         // waiter that starts the next job the moment the slot is free must find its own entry.
         {
@@ -1630,21 +1773,20 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
     }
 }
 
-/// Writes a finished job into the history of its desktop (the `Inner` form of
-/// [`JobRunner::record_history`], for the job task).
-fn record_history<H: BackupHost, E: BackupEnv>(
-    i: &Arc<Inner<H, E>>,
-    desktop: &str,
-    outcome: &JobOutcome,
-    started_unix: u64,
-    read_data_percent: Option<u32>,
-) {
-    JobRunner { inner: i.clone() }.record_history(
-        desktop,
-        outcome,
-        started_unix,
-        read_data_percent,
-    );
+/// Whether a failed `CHECK` found the repository damaged or unverifiable (ipc.md section 31):
+/// the worker ran and said so (`ENGINE` with no repository class, or `INTEGRITY`). A cancel, a
+/// revoked token, a lease held elsewhere, an unreachable Drive, a deadline or a lost link did
+/// not find damage.
+pub fn check_found_damage(f: &Failure) -> bool {
+    matches!(
+        f,
+        Failure::WorkerFailed(WorkerError::Engine | WorkerError::Integrity)
+    )
+}
+
+fn self_generation<H: BackupHost, E: BackupEnv>(i: &Inner<H, E>, desktop: &str) -> (u64, u64) {
+    let g = lock(&i.generations);
+    (g.0, g.1.get(desktop).copied().unwrap_or(0))
 }
 
 fn detail_of(f: &Failure) -> String {

@@ -169,8 +169,9 @@ async fn a_host_without_backup_credentials_answers_backup_not_configured_and_aud
         !h.audit.lines().iter().any(|l| l.contains("requested:")),
         "a refused job is not a job"
     );
-    // The other job-starting commands meet the same refusal in the same place; a restore of a
-    // snapshot that was never recorded is NOT_FOUND before it asks for anything.
+    // The other job-starting commands meet the same refusal in the same place. (A restore of a
+    // snapshot privd never recorded is NOT_FOUND only once admission reaches that check, which
+    // is after the credentials: with no backup key it is BACKUP_NOT_CONFIGURED, as here.)
     let r = call(
         &h,
         Role::Gateway,
@@ -384,4 +385,40 @@ async fn the_five_commands_that_stay_reserved_still_answer_unimplemented() {
         let r = call(&h, Role::Gateway, c).await;
         assert_eq!(err(&r).code(), ErrorCode::Unimplemented, "{r:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rate_buckets_are_per_desktop() {
+    // BackupRun: 12 an hour per role and desktop. Another desktop has its own bucket.
+    let h = Harness::start(me());
+    ready(&h).await;
+    h.incus
+        .add_desktop("hx-other", "ubuntu-24.04-xfce-basic", "bob", true);
+    h.daemon.register_desktop("other").unwrap();
+    let run_on = |d: &str| {
+        Command::BackupRun(pb::BackupRunRequest {
+            desktop_id: d.into(),
+        })
+    };
+    for _ in 0..12 {
+        assert_eq!(
+            err(&call(&h, Role::Admin, run_on("main")).await).detail(),
+            ErrorDetail::BackupNotConfigured
+        );
+    }
+    assert_eq!(
+        err(&call(&h, Role::Admin, run_on("main")).await).code(),
+        ErrorCode::ResourceExhausted
+    );
+    // "other" is untouched by the exhausted bucket of "main".
+    for _ in 0..12 {
+        assert_eq!(
+            err(&call(&h, Role::Admin, run_on("other")).await).detail(),
+            ErrorDetail::BackupNotConfigured
+        );
+    }
+    assert_eq!(
+        err(&call(&h, Role::Admin, run_on("other")).await).code(),
+        ErrorCode::ResourceExhausted
+    );
 }
