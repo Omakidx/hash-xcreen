@@ -21,6 +21,7 @@
 //! | [`completed`] | the completed-backups record, retention, the `FORGET_PRUNE` spec builder |
 //! | [`recovery`] | crash recovery and the cleanup before `DestroyDesktop` and `Uninstall` |
 //! | [`progress`] | privd's phase table, step texts and the 10 per second throttle |
+//! | [`upload`] | the upload cap: client presence, the rate, the uplink estimate and its meter (`uplink.json`) |
 //! | [`spec`], [`creds`], [`clock`] | job specs, the backup key reader, the monotonic clock |
 //!
 //! # Internal API (what the commands of section 6.14 use)
@@ -36,6 +37,8 @@
 //! * [`runner::JobRunner::recover`]: crash recovery (the server starts it at start).
 //! * [`runner::JobRunner::teardown_cleanup`]: for `DestroyDesktop` and `Uninstall`.
 //! * [`runner::JobRunner::completed`]: the completed-backups record of a desktop.
+//! * [`runner::JobRunner::set_client_presence`], [`runner::JobRunner::upload_status`]: the upload
+//!   cap (ipc.md section 29).
 //!
 //! The commands of section 6.14 that start jobs are detached: nothing a request does (cancel,
 //! deadline, a closed connection) cancels a job, and the runner is given no progress sink by them;
@@ -67,6 +70,7 @@ pub mod relay;
 pub mod runner;
 pub mod slot;
 pub mod spec;
+pub mod upload;
 pub mod worker_link;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -233,6 +237,10 @@ pub enum Failure {
     Unavailable,
     /// A bug or a failure of privd's own.
     Internal(String),
+    /// The Drive has too little free space for the backup (ipc.md section 29, "The quota
+    /// check"): nothing was snapshotted or uploaded. A failure of privd's, with no repository
+    /// class and no back-off.
+    QuotaShort,
 }
 
 impl Failure {
@@ -255,6 +263,7 @@ impl Failure {
             Self::TooLarge => "TOO_LARGE",
             Self::Unavailable => "UNAVAILABLE",
             Self::Internal(_) => "INTERNAL",
+            Self::QuotaShort => "QUOTA_SHORT",
         }
     }
 
@@ -375,6 +384,9 @@ pub enum AlertKind {
     /// A `CHECK` failed (not one that was cancelled): the repository may be damaged. Not retried
     /// in a loop and no back-off, a check only reads (ipc.md section 31).
     CheckFailed,
+    /// The Drive has too little free space for a backup (`QUOTA_SHORT`). No back-off: the
+    /// scheduler reschedules and the drive-full prune is part 2B.
+    DriveFull,
 }
 
 /// A boxed future, so that [`BackupEnv`] needs no generic methods.

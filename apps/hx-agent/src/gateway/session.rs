@@ -50,7 +50,7 @@ use hx_proto::message::{MgmtDirection, sanitize_device_name};
 use hx_proto::pb::{self, control_message::Message as Ctl};
 use hx_proto::version::Features;
 use hx_transport::Connection;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, broadcast, watch};
 
 use super::desktop::{
     AttachRequest, DesktopLink, DesktopSupervisor, DetachReason, GuardedClient, LinkClient,
@@ -67,6 +67,16 @@ use super::util::{device_id, log_text, short_id};
 pub const GOODBYE_FLUSH: Duration = Duration::from_secs(1);
 /// How long a device's own old connection has to answer before it counts as dead.
 const SELF_REPLACE_PING: Duration = Duration::from_secs(1);
+/// How often gatewayd repeats `SetClientPresence` while a client holds the desktop; privd lets a
+/// `true` expire after 15 minutes (`docs/ipc.md` sections 6.14 and 29).
+pub const PRESENCE_REFRESH: Duration = Duration::from_secs(5 * 60);
+/// Bound on one `SetClientPresence` call.
+pub const PRESENCE_CALL_TIMEOUT: Duration = Duration::from_secs(15);
+/// How soon a `SetClientPresence` that failed is tried again (at most this, never more than the
+/// refresh).
+const PRESENCE_RETRY: Duration = Duration::from_secs(30);
+/// How many times a failed `false` is tried again; privd's expiry covers the rest.
+const PRESENCE_FALSE_RETRIES: u32 = 3;
 /// Bound on each takeover step that calls into the link.
 const LINK_STEP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Bound on writing one message to a client's control channel from the session loop.
@@ -86,6 +96,11 @@ pub struct SessionSettings {
     pub manage_idle: Duration,
     /// How often a session re-reads the registry as a backstop for unannounced revocations.
     pub watch_interval: Duration,
+    /// How often `SetClientPresence` is repeated while a client holds the desktop
+    /// ([`PRESENCE_REFRESH`]; tests shorten it).
+    pub presence_refresh: Duration,
+    /// The bound on one `SetClientPresence` call ([`PRESENCE_CALL_TIMEOUT`]; tests shorten it).
+    pub presence_timeout: Duration,
 }
 
 struct Active {
@@ -127,6 +142,8 @@ pub struct SessionManager {
     server_mgmt: Arc<ServerMgmtService>,
     privd: PrivdClient,
     next_token: AtomicU64,
+    /// Whether a client holds the desktop, for the task that keeps privd told (below).
+    presence: watch::Sender<bool>,
 }
 
 impl SessionManager {
@@ -140,6 +157,18 @@ impl SessionManager {
         live: Arc<LiveSessions>,
         clock: Arc<dyn Clock>,
     ) -> Arc<Self> {
+        let (presence, presence_rx) = watch::channel(false);
+        // privd is told whether a client holds the desktop: on every change and again every
+        // `presence_refresh`. The task ends with the manager (its sender).
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(presence_loop(
+                privd.clone(),
+                settings.desktop_id.clone(),
+                presence_rx,
+                settings.presence_refresh,
+                settings.presence_timeout,
+            ));
+        }
         Arc::new(Self {
             supervisor: DesktopSupervisor::new(privd.clone(), settings.desktop_id.clone()),
             limiter: TakeoverLimiter::new(settings.takeover, clock),
@@ -151,6 +180,7 @@ impl SessionManager {
             server_mgmt,
             privd,
             next_token: AtomicU64::new(1),
+            presence,
         })
     }
 
@@ -190,8 +220,33 @@ impl SessionManager {
         drop(live_guard);
     }
 
-    /// Claims the desktop for `device` (see the module documentation).
+    /// Claims the desktop for `device` (see the module documentation), and tells privd whether a
+    /// client holds the desktop afterwards.
     async fn claim(&self, conn: &Connection, device: &DeviceRecord, view: pb::ViewConfig) -> Claim {
+        let claim = self.claim_inner(conn, device, view).await;
+        // Read and published under the lock: whichever claim or release looks last publishes
+        // what is true (a refused or failed claim can have dropped a stale entry).
+        let active = self.active.lock().await;
+        self.publish_presence(active.is_some());
+        claim
+    }
+
+    /// Publishes whether a client holds the desktop (the caller holds the `active` lock). Only a
+    /// change wakes the presence task.
+    fn publish_presence(&self, held: bool) {
+        self.presence.send_if_modified(|v| {
+            let changed = *v != held;
+            *v = held;
+            changed
+        });
+    }
+
+    async fn claim_inner(
+        &self,
+        conn: &Connection,
+        device: &DeviceRecord,
+        view: pb::ViewConfig,
+    ) -> Claim {
         match tokio::time::timeout(READY_TIMEOUT, self.supervisor.ensure_ready()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
@@ -304,11 +359,86 @@ impl SessionManager {
             tracing::debug!(device = %short_id(&a.device_id), name = %log_text(&a.device_name, 64), "client left the desktop");
             a.client.detach(DetachReason::Left).await;
         }
+        self.publish_presence(active.is_some());
     }
 
     /// True if some client holds the desktop (tests and `Status`).
     pub async fn has_active_client(&self) -> bool {
         self.active.lock().await.is_some()
+    }
+}
+
+/// Keeps privd told whether a client holds the desktop (`SetClientPresence`, `docs/ipc.md`
+/// section 29): `true` as soon as one does and again every `refresh` while one does (privd lets a
+/// `true` expire after 15 minutes, so a crashed gatewayd cannot leave the cap on), `false` as soon
+/// as the desktop is released. Every call is bounded, and an error never touches a session:
+/// it is logged and the call is tried again (a `true` every `PRESENCE_RETRY` or refresh, a `false`
+/// a few times, after which privd's own expiry applies).
+async fn presence_loop(
+    privd: PrivdClient,
+    desktop: String,
+    mut rx: watch::Receiver<bool>,
+    refresh: Duration,
+    call_timeout: Duration,
+) {
+    let retry = refresh.min(PRESENCE_RETRY);
+    let mut held = false;
+    // A call timed out: it may still land at privd later, so the current state is sent again at
+    // once (a stalled `true` that lands after a later `false` must not keep the cap on).
+    let mut resend = false;
+    // Consecutive failures of the current state's call.
+    let mut failed = 0u32;
+    loop {
+        let wait = match (held, failed) {
+            _ if resend => None,
+            (true, 0) => Some(refresh),
+            (true, _) => Some(retry),
+            (false, n) if n > 0 && n <= PRESENCE_FALSE_RETRIES => Some(retry),
+            (false, _) => None,
+        };
+        let changed = match wait {
+            None if resend => {
+                resend = false;
+                let now_held = *rx.borrow_and_update();
+                if now_held != held {
+                    // A different state starts its own tries.
+                    failed = 0;
+                }
+                held = now_held;
+                None
+            }
+            Some(d) => tokio::select! {
+                r = rx.changed() => Some(r),
+                () = tokio::time::sleep(d) => None,
+            },
+            None => Some(rx.changed().await),
+        };
+        match changed {
+            // The manager is gone.
+            Some(Err(_)) => return,
+            Some(Ok(())) => {
+                held = *rx.borrow_and_update();
+                failed = 0;
+            }
+            // Time: the refresh, or the retry of a call that failed.
+            None => {}
+        }
+        match tokio::time::timeout(call_timeout, privd.set_client_presence(&desktop, held)).await {
+            Ok(Ok(_)) => failed = 0,
+            Ok(Err(e)) => {
+                failed = failed.saturating_add(1);
+                if failed == 1 {
+                    tracing::warn!(error = %e, held, "SetClientPresence failed; it is tried again");
+                }
+            }
+            Err(_) => {
+                failed = failed.saturating_add(1);
+                resend = held || failed <= PRESENCE_FALSE_RETRIES;
+                if failed == 1 {
+                    tracing::warn!(held, "SetClientPresence timed out; it is tried again");
+                }
+            }
+        }
     }
 }
 

@@ -40,6 +40,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use super::clock::Monotonic;
 use super::link_io::{Link, LinkEvent, LinkParts, OutQueue, SendError, frame};
 use super::progress::{JobProgress, ProgressMapper};
+use super::upload::{UplinkMeter, UploadPolicy};
 use super::{BackupEnv, Failure, JobState, JobStatus, LinkName, Timing};
 use crate::privd::cancel::CancelToken;
 use crate::privd::progress::ProgressSender;
@@ -47,8 +48,9 @@ use crate::privd::progress::ProgressSender;
 /// Called with the accepted result of a successful `BACKUP`.
 ///
 /// The flag is true when the job listed or read that snapshot before: it existed, so it is not
-/// the job's own and is not recorded (ipc.md section 29).
-pub type BackupHook = Box<dyn Fn(&pb::JobResult, bool) + Send + Sync>;
+/// the job's own and is not recorded (ipc.md section 29). The number is the object bytes privd
+/// relayed and the Drive helper committed as `Write` uploads for the job (downloads do not count), which bounds the `bytes_added` that is recorded.
+pub type BackupHook = Box<dyn Fn(&pb::JobResult, bool, u64) + Send + Sync>;
 
 /// The largest `PACK` or `INDEX` the Drive helper takes, and so the largest privd relays (ipc.md
 /// section 29, "Memory").
@@ -56,6 +58,51 @@ pub const DRIVE_WRITE_CAP: u32 = 72 * 1024 * 1024;
 
 /// The id of the `OpenRepo` request, the first of the Drive session.
 pub const OPEN_REPO_ID: u64 = 1;
+
+/// How many requests of its own privd has outstanding on the Drive link at most (`Quota` and
+/// `SetUploadRate`; `OpenRepo` is answered before either is sent): ipc.md section 25.
+pub const MAX_OWN_REQUESTS: usize = 2;
+
+/// How long privd waits for the answer to `Quota` before it skips the check (ipc.md section 29).
+pub const QUOTA_TIMEOUT_MS: u64 = 60_000;
+
+/// What privd asked of the Drive helper on its own account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnKind {
+    /// `SetUploadRate` with this rate.
+    Rate(u64),
+    /// `Quota`.
+    Quota,
+}
+
+/// A request of privd's own (ids come from the same counter as the relayed ones).
+struct OwnReq {
+    kind: OwnKind,
+    /// The last sign of life, for the guard timer (ipc.md section 32).
+    life: u64,
+    /// The caller gave up (a `Quota` that was not answered in time): the answer is ignored.
+    abandoned: bool,
+}
+
+/// What `Quota` came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuotaReply {
+    /// The Drive helper's numbers (untrusted).
+    Answer {
+        /// The quota, 0 = unlimited.
+        limit: u64,
+        /// What is used, the trash included.
+        usage: u64,
+        /// Of which in the trash.
+        usage_in_trash: u64,
+    },
+    /// The helper answered with an error of this class.
+    Error(ErrorClass),
+    /// No answer within [`QUOTA_TIMEOUT_MS`].
+    TimedOut,
+    /// The request could not be sent (the Drive link is closed).
+    NotSent,
+}
 
 /// Where progress goes.
 pub struct Reporter {
@@ -105,6 +152,7 @@ enum ReqOp {
 struct WriteState {
     hasher: Option<Sha256>,
     id: [u8; 32],
+    size: u64,
     end_forwarded: bool,
 }
 
@@ -186,6 +234,21 @@ pub struct Session<E: BackupEnv> {
     permission_answers: u32,
     pub(super) open_repo_answer: Option<pb::repo_response::Result>,
     on_backup_ok: Option<BackupHook>,
+    /// The upload cap's policy and the desktop it is for.
+    upload: Option<(Arc<UploadPolicy>, String)>,
+    /// `OpenRepo` has been answered `Done`: privd's own requests may be sent.
+    open_done: bool,
+    own: HashMap<u64, OwnReq>,
+    /// The rate the helper is known to hold (every session starts unlimited).
+    rate_applied: u64,
+    /// The `SetUploadRate` that is outstanding: its id and rate.
+    rate_inflight: Option<(u64, u64)>,
+    /// The rate the helper refused: not sent again until the wanted rate has changed.
+    rate_failed: Option<u64>,
+    quota_answer: Option<pb::repo_response::Result>,
+    meter: UplinkMeter,
+    /// Bytes of the `Write` uploads the helper committed in this job, whatever their size.
+    committed_upload_bytes: u64,
 }
 
 async fn next_event(l: &mut Option<Link>) -> Option<LinkEvent> {
@@ -254,6 +317,15 @@ impl<E: BackupEnv> Session<E> {
             permission_answers: 0,
             open_repo_answer: None,
             on_backup_ok: None,
+            upload: None,
+            open_done: false,
+            own: HashMap::new(),
+            rate_applied: 0,
+            rate_inflight: None,
+            rate_failed: None,
+            quota_answer: None,
+            meter: UplinkMeter::new(),
+            committed_upload_bytes: 0,
         }
     }
 
@@ -265,6 +337,19 @@ impl<E: BackupEnv> Session<E> {
 
     fn now(&self) -> u64 {
         self.mono.now_ms()
+    }
+
+    /// Gives the session the upload cap's policy for `desktop`: it then keeps the Drive helper's
+    /// rate at the policy's wanted rate (ipc.md section 29, "Delivery") and measures the uplink.
+    pub fn set_upload(&mut self, policy: Arc<UploadPolicy>, desktop: String) {
+        self.upload = Some((policy, desktop));
+    }
+
+    /// `OpenRepo` was answered `Done`: the session may now send requests of its own, and sends
+    /// the wanted rate at once if it is not 0 (a session starts unlimited).
+    pub fn open_done(&mut self) {
+        self.open_done = true;
+        self.sync_rate();
     }
 
     /// Moves to phase `index` of privd's table and reports it if it is due.
@@ -415,6 +500,191 @@ impl<E: BackupEnv> Session<E> {
                     )));
                 }
             }
+        }
+    }
+
+    // ----- requests of privd's own (ipc.md section 29) -----------------------------------
+
+    fn can_send_own(&self) -> bool {
+        self.open_done
+            && self.own.len() < MAX_OWN_REQUESTS
+            && self.drive_dead.is_none()
+            && self.forced.is_none()
+            && self
+                .drive
+                .as_ref()
+                .is_some_and(|l| l.open && l.state.can_request(false))
+    }
+
+    /// Sends a request of privd's own; `None` when it cannot be sent.
+    fn send_own(&mut self, op: pb::repo_request::Op, kind: OwnKind) -> Option<u64> {
+        if !self.can_send_own() {
+            return None;
+        }
+        let id = self.next_drive_req;
+        self.next_drive_req += 1;
+        let f = frame(pb::repo_frame::Frame::Request(pb::RepoRequest {
+            req_id: id,
+            op: Some(op),
+        }));
+        if !self.send_drive(&f) {
+            return None;
+        }
+        let life = self.now();
+        self.own.insert(
+            id,
+            OwnReq {
+                kind,
+                life,
+                abandoned: false,
+            },
+        );
+        Some(id)
+    }
+
+    /// Whether an upload cap is, or is about to be, in force on the Drive session: wanted,
+    /// delivered or on its way. An upload that is busy meanwhile says nothing about the uplink.
+    fn capped_now(&self) -> bool {
+        let wanted = self.upload.as_ref().map_or(0, |(p, d)| p.wanted(d));
+        // While the daily-limit gate is paused the helper is not uploading: that time is not
+        // uplink time either, so a pause counts as a cap.
+        wanted != 0
+            || self.rate_applied != 0
+            || self.rate_inflight.is_some_and(|(_, r)| r != 0)
+            || self.pause_end_mono.is_some()
+    }
+
+    /// Brings the Drive helper's rate to the wanted one: at most one `SetUploadRate`
+    /// outstanding, worked out when it is sent so that the newest wanted rate always wins, and
+    /// nothing while the wanted rate is what the helper already has.
+    fn sync_rate(&mut self) {
+        let Some((policy, desktop)) = self.upload.clone() else {
+            return;
+        };
+        let wanted = policy.wanted(&desktop);
+        // A change the clock made (the 15 minute expiry, the lift after 60 s) is announced here,
+        // once; a change a command made was announced by the command.
+        policy.note_rate(self.env.as_ref(), &desktop, wanted);
+        if self.capped_now() {
+            self.meter.spoil();
+        }
+        if self.rate_failed.is_some_and(|f| f != wanted) {
+            self.rate_failed = None;
+        }
+        if !self.open_done
+            || self.rate_inflight.is_some()
+            || wanted == self.rate_applied
+            || self.rate_failed == Some(wanted)
+            || self.drain.is_some()
+        {
+            return;
+        }
+        if let Some(id) = self.send_own(
+            Op::SetUploadRate(pb::SetUploadRate {
+                bytes_per_s: wanted,
+            }),
+            OwnKind::Rate(wanted),
+        ) {
+            self.rate_inflight = Some((id, wanted));
+        }
+    }
+
+    fn on_own_answer(&mut self, id: u64, own: OwnReq, result: pb::repo_response::Result) {
+        use pb::repo_response::Result as R;
+        match own.kind {
+            OwnKind::Rate(rate) => {
+                if self.rate_inflight.is_some_and(|(i, _)| i == id) {
+                    self.rate_inflight = None;
+                }
+                match result {
+                    R::Error(e) => {
+                        self.rate_failed = Some(rate);
+                        let class = ErrorClass::try_from(e.class).unwrap_or(ErrorClass::Internal);
+                        self.env.audit(&format!(
+                            "backup job {}: the Drive helper refused SetUploadRate (class {class:?}); the job goes on",
+                            self.job_hex
+                        ));
+                    }
+                    _ => self.rate_applied = rate,
+                }
+            }
+            OwnKind::Quota => {
+                if !own.abandoned {
+                    self.quota_answer = Some(result);
+                }
+            }
+        }
+    }
+
+    /// Asks the Drive helper for the quota and waits for the answer for at most
+    /// [`QUOTA_TIMEOUT_MS`] (the job's cancel, deadline and the loss of the link end the wait too:
+    /// see [`Session::abort_reason`]). A request that was not answered in time is cancelled and
+    /// its answer ignored.
+    pub async fn query_quota(&mut self) -> QuotaReply {
+        let Some(id) = self.send_own(Op::Quota(pb::Quota {}), OwnKind::Quota) else {
+            return QuotaReply::NotSent;
+        };
+        let by = self.now().saturating_add(QUOTA_TIMEOUT_MS);
+        self.pump_until(|s| s.quota_answer.is_some() || s.now() >= by)
+            .await;
+        if let Some(r) = self.quota_answer.take() {
+            return match r {
+                pb::repo_response::Result::QuotaResult(q) => QuotaReply::Answer {
+                    limit: q.limit,
+                    usage: q.usage,
+                    usage_in_trash: q.usage_in_trash,
+                },
+                pb::repo_response::Result::Error(e) => {
+                    QuotaReply::Error(ErrorClass::try_from(e.class).unwrap_or(ErrorClass::Internal))
+                }
+                _ => QuotaReply::Error(ErrorClass::Internal),
+            };
+        }
+        // Not answered: the caller gave up or the job is ending. The helper is told, and its late
+        // answer (the request stays outstanding until then) is ignored.
+        if let Some(o) = self.own.get_mut(&id) {
+            o.abandoned = true;
+        }
+        if self.drive_dead.is_none()
+            && self
+                .drive
+                .as_ref()
+                .is_some_and(|l| l.open && l.state.is_outstanding(id))
+        {
+            self.send_drive(&frame(pb::repo_frame::Frame::CancelRequest(
+                pb::CancelRequest { req_id: id },
+            )));
+        }
+        QuotaReply::TimedOut
+    }
+
+    // ----- the uplink measure -------------------------------------------------------------
+
+    fn meter_started(&mut self, d_id: u64, size: u64) {
+        let capped = self.capped_now();
+        let now = self.now();
+        self.meter.upload_started(d_id, size, now, capped);
+    }
+
+    fn meter_finished(&mut self, d_id: u64, ok: bool) {
+        let now = self.now();
+        if let Some((bytes, ms)) = self.meter.upload_finished(d_id, ok, now) {
+            self.take_sample(bytes, ms);
+        }
+    }
+
+    fn take_sample(&mut self, bytes: u64, ms: u64) {
+        if let Some((policy, _)) = &self.upload {
+            policy.add_sample(self.env.as_ref(), bytes, ms);
+        }
+    }
+
+    /// The end of the job's relay: what the meter holds is folded into the estimate if it is
+    /// enough (ipc.md section 29).
+    pub fn finish_uplink(&mut self) {
+        let now = self.now();
+        if let Some((bytes, ms)) = self.meter.finish(now) {
+            self.take_sample(bytes, ms);
         }
     }
 
@@ -639,6 +909,10 @@ impl<E: BackupEnv> Session<E> {
                 }
             }
             self.check_guard(now);
+            self.sync_rate();
+            if let Some((bytes, ms)) = self.meter.tick(now) {
+                self.take_sample(bytes, ms);
+            }
         }
         self.flush_progress();
     }
@@ -661,7 +935,15 @@ impl<E: BackupEnv> Session<E> {
         let open_stale = self
             .open_life
             .is_some_and(|l| now >= l.max(pause_end).saturating_add(guard));
-        if stale || open_stale {
+        // privd's own requests are guarded like the rest (ipc.md section 29, "Delivery").
+        let own_stale = self.own.iter().any(|(id, o)| {
+            now >= o.life.max(pause_end).saturating_add(guard)
+                && self
+                    .drive
+                    .as_ref()
+                    .is_some_and(|l| l.state.is_outstanding(*id))
+        });
+        if stale || open_stale || own_stale {
             self.drive_lost(ErrorClass::Unavailable, Failure::Guard);
         }
     }
@@ -742,7 +1024,7 @@ impl<E: BackupEnv> Session<E> {
         {
             let existed = <[u8; 32]>::try_from(r.snapshot_id.as_ref())
                 .is_ok_and(|id| self.preexisting_snapshots.contains(&id));
-            h(&r, existed);
+            h(&r, existed, self.committed_upload_bytes);
         }
         self.result = Some(r);
         // Wait for `Bye` (or the end of the stream), but not for longer than the grace: a worker
@@ -857,6 +1139,7 @@ impl<E: BackupEnv> Session<E> {
                     ReqOp::Write(WriteState {
                         hasher: hashed.then(Sha256::new),
                         id,
+                        size: u64::from(w.size),
                         end_forwarded: false,
                     }),
                     format!("write {}", type_name(w.object_type)),
@@ -950,8 +1233,12 @@ impl<E: BackupEnv> Session<E> {
             }
         }
         w.end_forwarded = true;
+        let size = w.size;
         self.mapper.add_transfer(len);
-        self.send_data_on(LinkName::Drive, d_id, true, d.payload, permit);
+        if self.send_data_on(LinkName::Drive, d_id, true, d.payload, permit) {
+            // From here the helper holds the whole upload: it is busy until it answers.
+            self.meter_started(d_id, size);
+        }
     }
 
     // ----- the Drive link -----------------------------------------------------------------
@@ -1014,6 +1301,10 @@ impl<E: BackupEnv> Session<E> {
             return;
         }
         let now = self.now();
+        if let Some(own) = self.own.remove(&d_id) {
+            self.on_own_answer(d_id, own, result);
+            return;
+        }
         let Some(&w_id) = self.by_drive.get(&d_id) else {
             return;
         };
@@ -1059,6 +1350,14 @@ impl<E: BackupEnv> Session<E> {
                 self.send_worker(&f);
             }
             R::Done(d) => {
+                let committed = self.reqs.get(&w_id).and_then(|r| match &r.op {
+                    ReqOp::Write(w) if w.end_forwarded => Some(w.size),
+                    _ => None,
+                });
+                if let Some(size) = committed {
+                    self.committed_upload_bytes = self.committed_upload_bytes.saturating_add(size);
+                    self.meter_finished(d_id, true);
+                }
                 let f = frame(pb::repo_frame::Frame::Response(pb::RepoResponse {
                     req_id: w_id,
                     result: Some(R::Done(d)),
@@ -1089,6 +1388,14 @@ impl<E: BackupEnv> Session<E> {
             && self.first_err.is_none()
         {
             self.first_err = Some(class);
+        }
+        let failed_write = self
+            .reqs
+            .get(&w_id)
+            .filter(|r| matches!(r.op, ReqOp::Write(_)))
+            .map(|r| r.d_id);
+        if let Some(d) = failed_write {
+            self.meter_finished(d, false);
         }
         let req = self.reqs.get_mut(&w_id);
         let mut close_upload = None;
@@ -1143,6 +1450,9 @@ impl<E: BackupEnv> Session<E> {
         for r in self.reqs.values_mut() {
             r.life = now;
         }
+        for o in self.own.values_mut() {
+            o.life = now;
+        }
         if self.open_life.is_some() {
             self.open_life = Some(now);
         }
@@ -1150,6 +1460,8 @@ impl<E: BackupEnv> Session<E> {
         let day = 26 * 60 * 60 * 1000;
         match pb::EventKind::try_from(e.kind).unwrap_or(pb::EventKind::Unspecified) {
             pb::EventKind::PausedDailyLimit => {
+                // Time at the daily-limit gate is not time spent uploading.
+                self.meter.spoil();
                 let until = if e.until_ms == 0 {
                     unix_ms + 60 * 60 * 1000
                 } else {
@@ -1158,6 +1470,10 @@ impl<E: BackupEnv> Session<E> {
                 let wait = until.saturating_sub(unix_ms);
                 self.pause_end_mono = Some(now + wait);
                 self.reporter.paused(Some(until));
+            }
+            pb::EventKind::Retrying => {
+                // A retry's delay is not uplink time either.
+                self.meter.spoil();
             }
             pb::EventKind::Resumed => {
                 self.pause_end_mono = None;
@@ -1178,6 +1494,9 @@ impl<E: BackupEnv> Session<E> {
             return;
         }
         self.drive_dead = Some(class);
+        self.own.clear();
+        self.rate_inflight = None;
+        self.meter.spoil();
         if !matches!(class, ErrorClass::NotFound | ErrorClass::Cancelled)
             && self.first_err.is_none()
         {

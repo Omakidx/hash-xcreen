@@ -294,3 +294,23 @@ async fn a_request_that_was_fully_sent_is_not_retried_when_the_connection_breaks
         .count();
     assert_eq!(verifies, 2, "the broken call was sent once, not retried");
 }
+
+#[tokio::test]
+async fn set_client_presence_sends_the_desktop_and_the_flag_and_returns_the_cap() {
+    let (_d, fake) = setup();
+    let c = client(&fake);
+    assert_eq!(c.set_client_presence("main", true).await.unwrap(), 524_288);
+    assert_eq!(c.set_client_presence("main", false).await.unwrap(), 0);
+    fake.with(|s| {
+        assert_eq!(
+            s.presence_calls,
+            vec![("main".to_string(), true), ("main".to_string(), false)]
+        );
+        s.presence_fail = true;
+    });
+    // An error answer is typed and the client goes on.
+    let e = c.set_client_presence("main", true).await.unwrap_err();
+    assert!(matches!(e, PrivdError::Remote(_)), "{e}");
+    fake.with(|s| s.presence_fail = false);
+    assert_eq!(c.set_client_presence("main", true).await.unwrap(), 524_288);
+}

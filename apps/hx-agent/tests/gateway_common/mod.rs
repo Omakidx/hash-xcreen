@@ -109,6 +109,11 @@ pub struct EnvOptions {
     pub manage_idle_s: u64,
     pub max_file_bytes: Option<u64>,
     pub link_unavailable: bool,
+    /// How often `SetClientPresence` is repeated while a client holds the desktop, in
+    /// milliseconds (`None`: the production 5 minutes).
+    pub presence_refresh_ms: Option<u64>,
+    /// The bound on one `SetClientPresence` call, in milliseconds (`None`: 15 s).
+    pub presence_timeout_ms: Option<u64>,
     /// Builds a link of the test's own (the relay) from the fake privd, instead of the
     /// recording fake.
     #[allow(clippy::type_complexity)]
@@ -124,6 +129,8 @@ impl Default for EnvOptions {
             manage_idle_s: 300,
             max_file_bytes: None,
             link_unavailable: false,
+            presence_refresh_ms: None,
+            presence_timeout_ms: None,
             custom_link: None,
         }
     }
@@ -165,6 +172,8 @@ impl Env {
         opts.admin_listener = Some(admin::bind(&admin_path).expect("admin socket"));
         opts.admin_policy = o.admin_policy;
         opts.clock = clock.clone();
+        opts.presence_refresh = o.presence_refresh_ms.map(Duration::from_millis);
+        opts.presence_timeout = o.presence_timeout_ms.map(Duration::from_millis);
         let gw = Gateway::start(opts).await.expect("gateway");
         Self {
             dir,

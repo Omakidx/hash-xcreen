@@ -118,6 +118,11 @@ impl BackupDirs {
         Ok(self.desktop_dir(desktop_id)?.join("history.json"))
     }
 
+    /// `uplink.json` (host-wide, ipc.md section 35).
+    pub fn uplink_path(&self) -> PathBuf {
+        self.root.join("uplink.json")
+    }
+
     /// `completed.json`.
     pub fn completed_path(&self, desktop_id: &str) -> io::Result<PathBuf> {
         Ok(self.desktop_dir(desktop_id)?.join("completed.json"))

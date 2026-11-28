@@ -156,6 +156,57 @@ pub fn entry_from_result(
     })
 }
 
+/// The least the quota check expects a backup to add: 64 MiB (ipc.md section 29).
+pub const QUOTA_MIN_ESTIMATE: u64 = 64 << 20;
+
+/// How many of the newest backups the quota estimate looks at.
+const QUOTA_LOOKBACK: usize = 7;
+
+/// The estimate of the new data of the next backup, bytes (ipc.md section 29, "The quota check";
+/// architecture section 9.7).
+///
+/// With backups recorded: twice the largest `bytes_added` of the newest 7 (by time, ties by the
+/// order they were added), at least 64 MiB. Without any, or with `rec` `None` (a record that
+/// cannot be read): half the desktop's used disk, 64 MiB when that is unknown. `bytes_added` is
+/// the worker's own report, so a record-based estimate is never more than the used disk (at least
+/// 64 MiB) when that is known: a backup cannot add more than the disk holds, and a worker that
+/// reports a huge figure cannot make later backups `QUOTA_SHORT` beyond what the disk holds.
+/// The bound is the used disk when it is known and above 0, else `root_size` (the desktop's root
+/// disk size) when it has one, else none: the recording of `bytes_added` is clamped to the bytes
+/// privd relayed (the runner), which holds anyway. Saturating throughout: a hostile figure cannot
+/// wrap.
+pub fn quota_estimate(
+    rec: Option<&CompletedRecord>,
+    disk_used: Option<u64>,
+    root_size: Option<u64>,
+) -> u64 {
+    let disk_used = disk_used.filter(|d| *d > 0);
+    let bound = disk_used.or(root_size.filter(|d| *d > 0));
+    match rec.filter(|r| !r.backups.is_empty()) {
+        Some(r) => {
+            let mut order: Vec<usize> = (0..r.backups.len()).collect();
+            order.sort_by(|a, b| {
+                r.backups[*b]
+                    .time_unix
+                    .cmp(&r.backups[*a].time_unix)
+                    .then(b.cmp(a))
+            });
+            let largest = order
+                .into_iter()
+                .take(QUOTA_LOOKBACK)
+                .map(|i| r.backups[i].bytes_added)
+                .max()
+                .unwrap_or(0);
+            let est = largest.saturating_mul(2).max(QUOTA_MIN_ESTIMATE);
+            match bound {
+                Some(d) => est.min(d.max(QUOTA_MIN_ESTIMATE)),
+                None => est,
+            }
+        }
+        None => disk_used.map_or(QUOTA_MIN_ESTIMATE, |d| d / 2),
+    }
+}
+
 /// The retention rules (architecture section 9.7). Each count keeps the newest backup of each of
 /// the most recent buckets that have one. **No rule counts backups**: a burst of backups (a
 /// compromised caller running many `BackupRun`s) fills one bucket only (ipc.md section 36,

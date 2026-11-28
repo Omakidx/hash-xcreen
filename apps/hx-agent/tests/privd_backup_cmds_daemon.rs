@@ -422,3 +422,161 @@ async fn the_rate_buckets_are_per_desktop() {
         ErrorCode::ResourceExhausted
     );
 }
+
+fn presence_on(d: &str, active: bool) -> Command {
+    Command::SetClientPresence(pb::SetClientPresenceRequest {
+        desktop_id: d.into(),
+        active,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn set_client_presence_is_class_a_per_desktop_rate_limited_and_not_counted_toward_the_thirty()
+{
+    let h = Harness::start(me());
+    // Not set up: class A is refused for Gateway like the other routine commands.
+    let e = err(&call(&h, Role::Gateway, presence_on("main", true)).await);
+    assert_eq!(
+        (e.code(), e.detail()),
+        (
+            ErrorCode::FailedPrecondition,
+            ErrorDetail::SetupWindowClosed
+        )
+    );
+    ready(&h).await;
+    h.incus
+        .add_desktop("hx-other", "ubuntu-24.04-xfce-basic", "bob", true);
+    h.daemon.register_desktop("other").unwrap();
+    // Both roles are served, and the answer is the cap.
+    let R::SetClientPresence(r) = ok(call(&h, Role::Gateway, presence_on("main", true)).await)
+    else {
+        panic!("not a presence result")
+    };
+    assert_eq!(r.upload_cap_bps, 524_288);
+    let R::SetClientPresence(r) = ok(call(&h, Role::Admin, presence_on("main", true)).await) else {
+        panic!("not a presence result")
+    };
+    assert_eq!(r.upload_cap_bps, 524_288);
+    // Unknown desktop: NOT_FOUND, and nothing is recorded for it, whatever the id looks like (a
+    // malformed one is refused earlier, at the socket: `hx-ipc`'s validation).
+    for id in ["ghost", "../x"] {
+        let e = err(&call(&h, Role::Gateway, presence_on(id, true)).await);
+        assert_eq!(e.code(), ErrorCode::NotFound, "{id}");
+        assert!(!h.daemon.backups().upload().client_active(id));
+    }
+    // Not counted toward the 30 a minute: 97 more of them (the Gateway has made 98 for "main" and
+    // the refused ones above consumed nothing of the hourly bucket), then the Gateway still has
+    // its whole 30.
+    for _ in 0..97 {
+        ok(call(&h, Role::Gateway, presence_on("main", true)).await);
+    }
+    for _ in 0..30 {
+        ok(call(
+            &h,
+            Role::Gateway,
+            Command::BackupCancel(pb::BackupCancelRequest {
+                desktop_id: "main".into(),
+                job_id: Default::default(),
+            }),
+        )
+        .await);
+    }
+    // 120 an hour per role and desktop: 98 are used, 22 are left and the 23rd is refused;
+    // "other" is untouched.
+    for _ in 0..22 {
+        ok(call(&h, Role::Gateway, presence_on("main", true)).await);
+    }
+    let e = err(&call(&h, Role::Gateway, presence_on("main", true)).await);
+    assert_eq!(e.code(), ErrorCode::ResourceExhausted);
+    assert!(e.retry_after_ms > 0 && e.retryable);
+    ok(call(&h, Role::Gateway, presence_on("other", true)).await);
+    // Admin has a bucket of its own, and the hour frees the first.
+    ok(call(&h, Role::Admin, presence_on("main", false)).await);
+    h.clock.advance_secs(3_601);
+    ok(call(&h, Role::Gateway, presence_on("main", false)).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn made_up_desktop_ids_make_no_buckets_and_their_audit_lines_are_throttled() {
+    let h = Harness::start(me());
+    ready(&h).await;
+    let keys_before = h.daemon.limiter_keys();
+    let lines_before = h.audit.lines().len();
+    let (mut not_found, mut limited) = (0, 0);
+    for i in 0..5000 {
+        let r = call(&h, Role::Gateway, presence_on(&format!("u{i}"), true)).await;
+        match err(&r).code() {
+            ErrorCode::NotFound => not_found += 1,
+            ErrorCode::ResourceExhausted => limited += 1,
+            c => panic!("{c:?}"),
+        }
+    }
+    // They share one bucket per role and command: 120 a time, then the shared limit.
+    assert_eq!((not_found, limited), (120, 4880));
+    assert!(
+        h.daemon.limiter_keys() <= keys_before + 3,
+        "{} keys after {keys_before}",
+        h.daemon.limiter_keys()
+    );
+    // The audit log did not take 5000 lines: refusals and NOT_FOUND share the 5 a second.
+    let lines = h.audit.lines().len() - lines_before;
+    assert!(lines <= 20, "{lines} audit lines");
+    // A desktop privd manages keeps its own bucket.
+    ok(call(&h, Role::Gateway, presence_on("main", true)).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hosts_disk_use_is_none_when_incus_reports_nothing_or_zero() {
+    use hx_agent::privd::backup::host::{BackupHost, IncusHost};
+    use hx_agent::privd::testing::FakeProbe;
+    let h = Harness::start(me());
+    ready(&h).await;
+    let host = IncusHost::new(
+        h.incus.client(),
+        hx_provision::host::Naming::production(),
+        h.runner.clone(),
+        std::sync::Arc::new(FakeProbe::default()),
+    );
+    let set = |extra: serde_json::Value| {
+        h.incus.with(|s| {
+            s.instances.get_mut("hx-main").unwrap().state_extra = extra;
+        });
+    };
+    let used = || async {
+        host.desktop_facts("hx-main")
+            .await
+            .unwrap()
+            .unwrap()
+            .disk_used_bytes
+    };
+    set(serde_json::json!({"disk": {"root": {"usage": 5_368_709_120u64}}}));
+    assert_eq!(used().await, Some(5_368_709_120));
+    // A driver without accounting reports 0 (or nothing): that is no figure.
+    set(serde_json::json!({"disk": {"root": {"usage": 0}}}));
+    assert_eq!(used().await, None);
+    set(serde_json::json!({"disk": {}}));
+    assert_eq!(used().await, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_real_desktop_named_unknown_does_not_share_the_bucket_of_made_up_ids() {
+    let h = Harness::start(me());
+    ready(&h).await;
+    h.incus
+        .add_desktop("hx-unknown", "ubuntu-24.04-xfce-basic", "bob", true);
+    h.daemon.register_desktop("unknown").unwrap();
+    // Drain the shared bucket of made-up ids.
+    for i in 0..200 {
+        let e = err(&call(&h, Role::Gateway, presence_on(&format!("u{i}"), true)).await);
+        assert!(matches!(
+            e.code(),
+            ErrorCode::NotFound | ErrorCode::ResourceExhausted
+        ));
+    }
+    assert_eq!(
+        err(&call(&h, Role::Gateway, presence_on("zz", true)).await).code(),
+        ErrorCode::ResourceExhausted
+    );
+    // The real desktop has its own bucket.
+    ok(call(&h, Role::Gateway, presence_on("unknown", true)).await);
+}

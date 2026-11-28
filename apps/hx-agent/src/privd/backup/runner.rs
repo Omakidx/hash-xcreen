@@ -22,19 +22,22 @@ use hx_provision::incus::JobId;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use zeroize::Zeroizing;
 
-use super::completed::{CompletedRecord, MAX_FORGET_PER_JOB, entry_from_result, forget_list};
+use super::completed::{
+    CompletedRecord, MAX_FORGET_PER_JOB, entry_from_result, forget_list, quota_estimate,
+};
 use super::creds::{CredError, backup_key_present, drive_token_present, read_backup_key};
 use super::drive_link::{self, OpenParams};
 use super::history::{History, HistoryEntry};
 use super::host::{BackupHost, HelperPlan, HostKind};
 use super::progress::{JobProgress, cleanup_index};
 use super::recovery::{Recovery, RecoveryReport, check_run_dir};
-use super::relay::{Reporter, RunEnd, Session};
+use super::relay::{QuotaReply, Reporter, RunEnd, Session};
 use super::slot::{
     Backoff, BackoffReason, BackupDirs, JobRecord, RecordError, ResumeRecord, SlotGuard, SlotTable,
     hex, kind_name, parse_hex32, remove_record,
 };
 use super::spec::{BuildCtx, JobSecrets, JobSpec, SpecError, build_job};
+use super::upload::UploadPolicy;
 use super::worker_link;
 use super::{
     Alert, AlertKind, BackupConfig, BackupEnv, Failure, JOB_FRAME_SLOTS, JobOutcome, JobState,
@@ -246,6 +249,10 @@ struct Inner<H: BackupHost, E: BackupEnv> {
     retried_at: Mutex<HashMap<String, u64>>,
     /// One recovery run at a time.
     recovery_run: tokio::sync::Mutex<()>,
+    /// Client presence per desktop and the uplink estimate (ipc.md section 29).
+    upload: Arc<UploadPolicy>,
+    /// The last quota privd read for each desktop's `BACKUP` check (in memory; `BackupStatus`).
+    quotas: Mutex<HashMap<String, QuotaInfo>>,
 }
 
 /// The runner. Cloning shares it.
@@ -282,6 +289,33 @@ pub struct RecoveryState {
     pub changed: bool,
 }
 
+/// What the quota check of a `BACKUP` read from Drive (`BackupStatus.quota`). The three figures
+/// are the Drive helper's, untrusted: they are shown as they came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaInfo {
+    /// The quota in bytes, 0 = unlimited.
+    pub limit: u64,
+    /// What is used, the trash included.
+    pub usage: u64,
+    /// Of which in the trash.
+    pub usage_in_trash: u64,
+    /// When privd read it, Unix seconds.
+    pub checked_unix: u64,
+    /// The estimate of the new data that the check compared against.
+    pub estimate: u64,
+}
+
+/// The upload cap of a desktop as `BackupStatus` shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadStatus {
+    /// A client holds the desktop (as of now).
+    pub client_active: bool,
+    /// The cap applied to the desktop's Drive session, bytes a second (0 = unlimited).
+    pub cap_bps: u64,
+    /// The uplink estimate, bytes a second (0 = none yet).
+    pub uplink_estimate_bps: u64,
+}
+
 /// What [`JobRunner::cancel_job`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CancelOutcome {
@@ -315,8 +349,10 @@ pub struct Effects {
     pub taken_over: bool,
     /// A back-off for writing jobs, and why.
     pub backoff: Option<BackoffReason>,
-    /// Raise the owner alert.
+    /// Raise the owner alert `INTEGRITY`.
     pub alert_integrity: bool,
+    /// Raise the owner alert `DRIVE_FULL`.
+    pub alert_drive_full: bool,
 }
 
 /// The effects of a failure.
@@ -340,6 +376,8 @@ pub fn effects_of(f: &Failure) -> Effects {
         Failure::Repo(ErrorClass::TooLarge) | Failure::TooLarge => {
             e.backoff = Some(BackoffReason::TooLarge);
         }
+        // No back-off: the scheduler reschedules, and nothing was uploaded.
+        Failure::QuotaShort => e.alert_drive_full = true,
         _ => {}
     }
     e
@@ -400,6 +438,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         mono: Arc<dyn super::clock::Monotonic>,
     ) -> Self {
         let dirs = BackupDirs::new(&cfg.state_dir);
+        let upload = Arc::new(UploadPolicy::load(dirs.clone(), mono.clone(), env.as_ref()));
         Self {
             inner: Arc::new(Inner {
                 cfg,
@@ -417,7 +456,38 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
                 recovery: Mutex::new(RecoveryState::default()),
                 retried_at: Mutex::new(HashMap::new()),
                 recovery_run: tokio::sync::Mutex::new(()),
+                upload,
+                quotas: Mutex::new(HashMap::new()),
             }),
+        }
+    }
+
+    /// The last Drive quota the `BACKUP` check of `desktop` read, with the estimate it used.
+    pub fn quota(&self, desktop: &str) -> Option<QuotaInfo> {
+        lock(&self.inner.quotas).get(desktop).copied()
+    }
+
+    /// The upload cap's policy: presence per desktop and the uplink estimate.
+    pub fn upload(&self) -> &Arc<UploadPolicy> {
+        &self.inner.upload
+    }
+
+    /// `SetClientPresence`: whether a client holds `desktop`. Returns the cap now applied to the
+    /// desktop's Drive session, bytes a second (0 = unlimited). The caller checked that privd
+    /// manages the desktop.
+    pub fn set_client_presence(&self, desktop: &str, active: bool) -> u64 {
+        self.inner
+            .upload
+            .set_presence(self.inner.env.as_ref(), desktop, active)
+    }
+
+    /// What `BackupStatus.upload` shows for `desktop`.
+    pub fn upload_status(&self, desktop: &str) -> UploadStatus {
+        let p = &self.inner.upload;
+        UploadStatus {
+            client_active: p.client_active(desktop),
+            cap_bps: p.wanted(desktop),
+            uplink_estimate_bps: p.estimate().unwrap_or(0),
         }
     }
 
@@ -708,6 +778,8 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
                 }
                 lock(&i.history).remove(d);
                 lock(&i.last).remove(d);
+                i.upload.forget(d);
+                lock(&i.quotas).remove(d);
             }
         }
         rep
@@ -1179,12 +1251,25 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         } else {
             (None, false, None)
         };
+        let instance = format!("{}{desktop}", i.cfg.instance_prefix);
         // A fresh target needs room for what it will hold and the pool's reserve (the larger of
-        // 2 GiB and 15%); a resumed target already has its space.
+        // 2 GiB and 15%); a resumed target already has its space. What it will hold is the larger
+        // of the worker's own `bytes_processed` (untrusted: a compromised worker can report 0) and
+        // the desktop's current disk use, which privd reads from Incus (ipc.md section 36,
+        // accepted risks). An unreadable figure leaves the worker's.
         if kind == JobKind::Restore
             && !reuse_target
-            && let Some(bytes) = recorded_bytes
+            && let Some(recorded) = recorded_bytes
         {
+            let disk_used = i
+                .host
+                .desktop_facts(&instance)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|f| f.disk_used_bytes)
+                .unwrap_or(0);
+            let bytes = recorded.max(disk_used);
             match i.host.pool_space() {
                 Some((total, free))
                     if free
@@ -1193,7 +1278,6 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
                 _ => return Err(StartError::DiskFull),
             }
         }
-        let instance = format!("{}{desktop}", i.cfg.instance_prefix);
         let facts = if kind == JobKind::Backup {
             Some(
                 i.host
@@ -1344,6 +1428,8 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
             reserved,
             resumable: record.resumable,
             generation,
+            disk_used: facts.as_ref().and_then(|f| f.disk_used_bytes),
+            root_size: facts.as_ref().and_then(|f| f.root_size_bytes()),
         };
         let handle = JobHandle {
             job_id: job.hex(),
@@ -1408,6 +1494,11 @@ struct JobTask<H: BackupHost, E: BackupEnv> {
     reserved: OwnedSemaphorePermit,
     resumable: bool,
     generation: (u64, u64),
+    /// The desktop's disk use when the job was admitted (a `BACKUP`): the quota check's
+    /// first-backup estimate and the bound of the others.
+    disk_used: Option<u64>,
+    /// The root disk size of the desktop's configuration, when it has one.
+    root_size: Option<u64>,
 }
 
 /// What the task made, so that cleanup knows what to remove.
@@ -1483,6 +1574,8 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
             snapshot_hex,
             resumable,
             generation,
+            disk_used,
+            root_size,
         } = self;
         let kind = spec.kind();
         let job_hex = job.hex();
@@ -1501,13 +1594,14 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
             deadline,
             reporter,
         );
+        s.set_upload(i.upload.clone(), desktop.clone());
         let recorded = Arc::new(AtomicBool::new(false));
         if kind == JobKind::Backup {
             let dirs = i.dirs.clone();
             let env = i.env.clone();
             let (d2, j2) = (desktop.clone(), job_hex.clone());
             let recorded = recorded.clone();
-            s.set_backup_hook(Box::new(move |r, existed| {
+            s.set_backup_hook(Box::new(move |r, existed, relayed| {
                 // Before cleanup, with fsync (ipc.md section 35).
                 let Ok(path) = dirs.completed_path(&d2) else {
                     return;
@@ -1526,7 +1620,11 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
                         return;
                     }
                 };
-                if let Some(e) = entry_from_result(&j2, env.now_unix(), r) {
+                if let Some(mut e) = entry_from_result(&j2, env.now_unix(), r) {
+                    // The worker's `bytes_added` is its own report: a backup cannot have added
+                    // more than the uploads the helper committed (ipc.md section 29; downloads
+                    // do not count), so a forged figure cannot stay in the quota estimate.
+                    e.bytes_added = e.bytes_added.min(relayed);
                     // `recorded` says that privd added the backup, not that the call ran.
                     let added = rec.add(e);
                     match rec.store(&path) {
@@ -1550,6 +1648,8 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
         match drive_link::open(&mut s, &i.cfg.drive_socket, &open, raw).await {
             Err(f) => setup = Some(f),
             Ok(()) => {
+                // The session may now send requests of its own, the cap first.
+                s.open_done();
                 // The Drive helper has just used the token: it works, so the host no longer needs
                 // the user to reconnect Drive (ipc.md section 26, decision 20). Only privd can
                 // prove it, which is why gatewayd cannot clear the flag.
@@ -1571,6 +1671,14 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
         }
         if setup.is_none() {
             setup = s.abort_reason();
+        }
+
+        // The quota check of a `BACKUP`, before anything is snapshotted or uploaded.
+        if setup.is_none() && kind == JobKind::Backup {
+            setup = quota_check(&i, &mut s, &desktop, &job_hex, disk_used, root_size).await;
+            if setup.is_none() {
+                setup = s.abort_reason();
+            }
         }
 
         // Step 3: the snapshot.
@@ -1654,6 +1762,8 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
                 Err(f) => setup = Some(f),
             }
         }
+        // What the uplink meter holds is folded into the estimate (ipc.md section 29).
+        s.finish_uplink();
         // A helper whose worker ended in order (a result of any kind, no failure without grace)
         // is waited for; any other is stopped by force.
         let graceful = end
@@ -1883,6 +1993,102 @@ fn apply_effects<H: BackupHost, E: BackupEnv>(
             job_id: job_hex.to_string(),
         });
     }
+    if e.alert_drive_full {
+        i.env.alert(&Alert {
+            kind: AlertKind::DriveFull,
+            desktop_id: desktop.to_string(),
+            job_id: job_hex.to_string(),
+        });
+    }
+}
+
+/// The quota check of a `BACKUP` (ipc.md section 29, "The quota check"): after `OpenRepo` and
+/// before the snapshot, so a refusal costs nothing. Returns the failure that ends the job, if any.
+///
+/// * `free = limit - usage` with saturating arithmetic; `limit` 0 is unlimited; `usage` above
+///   `limit` leaves nothing free. The figures are the Drive helper's and untrusted.
+/// * Short of the estimate: `QUOTA_SHORT` (effects: the owner alert `DRIVE_FULL`, no back-off).
+/// * `Quota` failed with `AUTH_REVOKED` or `LEASE_HELD`: the job fails with that class and the
+///   usual effects of section 31 follow.
+/// * Any other class, no answer in 60 s or a link that cannot take the request: the check is
+///   skipped and the skip is audited.
+async fn quota_check<H: BackupHost, E: BackupEnv>(
+    i: &Inner<H, E>,
+    s: &mut Session<E>,
+    desktop: &str,
+    job_hex: &str,
+    disk_used: Option<u64>,
+    root_size: Option<u64>,
+) -> Option<Failure> {
+    let rec = match i
+        .dirs
+        .completed_path(desktop)
+        .map_err(|e| e.to_string())
+        .and_then(|p| CompletedRecord::load(&p).map_err(|e| e.to_string()))
+    {
+        Ok(r) => Some(r),
+        Err(e) => {
+            i.env.audit(&format!(
+                "backup job {job_hex}: the record of completed backups cannot be read ({e}); the quota check uses the estimate of a first backup"
+            ));
+            None
+        }
+    };
+    let estimate = quota_estimate(rec.as_ref(), disk_used, root_size);
+    match s.query_quota().await {
+        QuotaReply::Answer {
+            limit,
+            usage,
+            usage_in_trash,
+        } => {
+            lock(&i.quotas).insert(
+                desktop.to_string(),
+                QuotaInfo {
+                    limit,
+                    usage,
+                    usage_in_trash,
+                    checked_unix: i.env.now_unix(),
+                    estimate,
+                },
+            );
+            // 0 is unlimited; a usage above the limit leaves nothing.
+            if limit != 0 {
+                let free = limit.saturating_sub(usage);
+                if free < estimate {
+                    i.env.audit(&format!(
+                        "backup job {job_hex}: the Drive has {free} bytes free and the backup may need {estimate} (QUOTA_SHORT)"
+                    ));
+                    return Some(Failure::QuotaShort);
+                }
+            }
+            None
+        }
+        QuotaReply::Error(c @ (ErrorClass::AuthRevoked | ErrorClass::LeaseHeld)) => {
+            s.note_repo_error(c);
+            Some(Failure::Repo(c))
+        }
+        QuotaReply::Error(c) => {
+            i.env.audit(&format!(
+                "backup job {job_hex}: the quota check was skipped (the Drive helper answered {c:?})"
+            ));
+            None
+        }
+        QuotaReply::TimedOut => {
+            // A cancel or a deadline that ended the wait is the job's fate, not a skipped check.
+            if s.abort_reason().is_none() {
+                i.env.audit(&format!(
+                    "backup job {job_hex}: the quota check was skipped (no answer within 60 s)"
+                ));
+            }
+            None
+        }
+        QuotaReply::NotSent => {
+            i.env.audit(&format!(
+                "backup job {job_hex}: the quota check was skipped (the Drive link cannot take the request)"
+            ));
+            None
+        }
+    }
 }
 
 /// Step 7 of ipc.md section 26. Returns the name of a restore target that was kept.
@@ -2111,6 +2317,14 @@ mod tests {
                 "{f:?}"
             );
         }
+        // A short Drive raises its alert and nothing else: no back-off, no attention flag.
+        assert_eq!(
+            effects_of(&Failure::QuotaShort),
+            Effects {
+                alert_drive_full: true,
+                ..Effects::default()
+            }
+        );
         for f in [
             Failure::Repo(ErrorClass::Transient),
             Failure::Repo(ErrorClass::RateLimited),

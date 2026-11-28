@@ -236,7 +236,19 @@ async fn backup_run_answers_the_job_id_and_status_shows_the_outcome_and_the_reco
     let rec = s.recovery.unwrap();
     assert!(rec.done && !rec.desktop_blocked && rec.reason.is_none());
     assert_eq!(s.backoff_until_unix, 0);
-    assert!(s.quota.is_none() && s.upload.is_none(), "W5b-2 fills these");
+    // The check read the fake Drive's unlimited quota (limit 0) and estimated a first backup at
+    // half of the desktop's 4 GiB; nobody is connected, so the cap is off.
+    assert_eq!(
+        s.quota,
+        Some(pb::DriveQuota {
+            limit: 0,
+            usage: 0,
+            usage_in_trash: 0,
+            checked_unix: 1_800_000_000,
+            estimate: 2 * GIB,
+        })
+    );
+    assert_eq!(s.upload, Some(pb::UploadCap::default()));
     assert!(!s.restore_kept && !s.watch_ended_by_time);
 
     // The job filter: the finished job matches, another id is NOT_FOUND.
@@ -2120,6 +2132,183 @@ async fn the_pool_rule_has_an_exact_boundary_skips_a_resumed_target_and_names_di
     .unwrap();
     rig.host.set_pool(Some((100 * GIB, needed)));
     assert!(restore_start(&rig, 2, false).await.is_ok());
+}
+
+async fn idle(rig: &Rig) {
+    rig.until("the restore to end", || {
+        rig.runner.current("main").is_none()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pool_rule_counts_the_larger_of_the_workers_bytes_and_the_desktops_disk_use() {
+    // ipc.md section 36: the worker's `bytes_processed` is untrusted, so privd also reads the
+    // desktop's disk use from Incus and the rule takes the larger.
+    let rig = Rig::ready().await;
+    rig.worker(restore_ok);
+    let discard = || async {
+        cmds::discard_restore(
+            &rig.runner,
+            &mut gw(),
+            pb::DiscardRestoreRequest {
+                desktop_id: "main".into(),
+            },
+        )
+        .await
+    };
+    // The worker reported 0, the disk holds 10 GiB: 10 GiB + the 15 GiB reserve are needed.
+    seed(&rig, &[(1, 100, 0)]);
+    rig.host.set_disk_used(Some(10 * GIB));
+    rig.host.set_pool(Some((100 * GIB, 25 * GIB - 1)));
+    let e = err_of(restore_start(&rig, 1, false).await);
+    assert_eq!(
+        (e.code, e.detail),
+        (ErrorCode::ResourceExhausted, ErrorDetail::Pool)
+    );
+    rig.host.set_pool(Some((100 * GIB, 25 * GIB)));
+    assert!(restore_start(&rig, 1, false).await.is_ok());
+    idle(&rig).await;
+    discard().await.unwrap();
+    // The worker's figure counts when it is the larger one (30 GiB against a 10 GiB disk).
+    seed(&rig, &[(1, 100, 30 * GIB)]);
+    rig.host.set_pool(Some((100 * GIB, 45 * GIB - 1)));
+    assert!(restore_start(&rig, 1, false).await.is_err());
+    rig.host.set_pool(Some((100 * GIB, 45 * GIB)));
+    assert!(restore_start(&rig, 1, false).await.is_ok());
+    idle(&rig).await;
+    discard().await.unwrap();
+    // A disk use that cannot be read leaves the worker's figure alone (0 here: the reserve only).
+    seed(&rig, &[(1, 100, 0)]);
+    rig.host.set_disk_used(None);
+    rig.host.set_pool(Some((100 * GIB, 15 * GIB)));
+    assert!(restore_start(&rig, 1, false).await.is_ok());
+    idle(&rig).await;
+}
+
+// ----- SetClientPresence, the upload and quota fields of BackupStatus (W5b-2) -------------------
+
+async fn presence(rig: &Rig, mut ctx: Ctx, desktop: &str, active: bool) -> Result<u64, CmdError> {
+    match cmds::set_client_presence(
+        &rig.runner,
+        &mut ctx,
+        pb::SetClientPresenceRequest {
+            desktop_id: desktop.into(),
+            active,
+        },
+    )
+    .await?
+    {
+        R::SetClientPresence(r) => Ok(r.upload_cap_bps),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn set_client_presence_answers_the_cap_for_both_roles_and_an_unknown_desktop_is_not_found() {
+    let rig = Rig::ready().await;
+    // Inactive to start, and the answer is the cap now applied.
+    assert_eq!(presence(&rig, gw(), "main", false).await.unwrap(), 0);
+    assert_eq!(presence(&rig, admin(), "main", false).await.unwrap(), 0);
+    assert_eq!(presence(&rig, gw(), "main", true).await.unwrap(), 524_288);
+    assert_eq!(
+        presence(&rig, admin(), "main", true).await.unwrap(),
+        524_288
+    );
+    // The cap stays for 60 s after the client left, then 0.
+    assert_eq!(presence(&rig, gw(), "main", false).await.unwrap(), 524_288);
+    rig.mono.advance_secs(61);
+    assert_eq!(presence(&rig, gw(), "main", false).await.unwrap(), 0);
+    // A desktop privd does not manage: NOT_FOUND, and nothing is recorded for it.
+    let e = presence(&rig, gw(), "ghost", true).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotFound);
+    assert!(!rig.runner.upload().client_active("ghost"));
+    // The cap only ever slows to a rate of at least 128 KiB/s or lifts: never a pause.
+    rig.runner
+        .upload()
+        .add_sample(rig.env.as_ref(), 64 << 20, 3_600_000);
+    assert_eq!(presence(&rig, gw(), "main", true).await.unwrap(), 131_072);
+    // One notice for each change of the cap, and none for a repeat.
+    let a = rig.audit();
+    assert_eq!(
+        a.matches("upload cap set to 524288 bytes/s").count(),
+        1,
+        "{a}"
+    );
+    assert_eq!(a.matches("upload cap lifted").count(), 1, "{a}");
+    assert_eq!(
+        a.matches("upload cap set to 131072 bytes/s").count(),
+        1,
+        "{a}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backup_status_shows_the_upload_cap_and_the_quota_the_same_to_both_roles() {
+    let rig = Rig::ready().await;
+    // Before anything: the upload block is there (inactive, unlimited, no estimate), the quota
+    // is absent.
+    let s = status_as(&rig, gw(), 0).await;
+    assert_eq!(s.upload, Some(pb::UploadCap::default()));
+    assert!(s.quota.is_none());
+    presence(&rig, gw(), "main", true).await.unwrap();
+    rig.runner
+        .upload()
+        .add_sample(rig.env.as_ref(), 640 << 20, 60_000);
+    let est = 640u64 * (1 << 20) * 1000 / 60_000;
+    let s = status_as(&rig, gw(), 0).await;
+    assert_eq!(
+        s.upload,
+        Some(pb::UploadCap {
+            client_active: true,
+            bytes_per_s: est / 2,
+            uplink_estimate_bps: est,
+        })
+    );
+    // A backup reads the quota: the numbers and the estimate it used (half of 4 GiB).
+    rig.drive.knobs.lock().unwrap().quota = Some((20 * GIB, 7 * GIB, GIB));
+    rig.worker(backup_ok);
+    run(&rig, gw()).await.unwrap();
+    finished(&rig, rpb::JobKind::Backup).await;
+    let g = status_as(&rig, gw(), 0).await;
+    let a = status_as(&rig, admin(), 0).await;
+    assert_eq!(
+        g.quota,
+        Some(pb::DriveQuota {
+            limit: 20 * GIB,
+            usage: 7 * GIB,
+            usage_in_trash: GIB,
+            checked_unix: 1_800_000_000,
+            estimate: 2 * GIB,
+        })
+    );
+    // Admin and Gateway see the same numbers, and nothing else: no internal text in the fields.
+    assert_eq!(g.quota, a.quota);
+    assert_eq!(g.upload, a.upload);
+    assert!(g.upload.unwrap().client_active);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quota_short_job_shows_as_a_failure_enum_to_both_roles_and_no_text() {
+    let rig = Rig::ready().await;
+    rig.drive.knobs.lock().unwrap().quota = Some((3 * GIB, 2 * GIB + GIB / 2, 0));
+    rig.worker(backup_ok);
+    run(&rig, gw()).await.unwrap();
+    finished(&rig, rpb::JobKind::Backup).await;
+    let g = status_as(&rig, gw(), 0).await;
+    let a = status_as(&rig, admin(), 0).await;
+    for s in [&g, &a] {
+        let o = s.last[0].outcome.as_ref().unwrap();
+        assert!(!o.ok && !o.recorded);
+        assert_eq!(o.failure, pb::BackupFailure::QuotaShort as i32);
+        assert_eq!((o.repo_class, o.worker_error), (0, 0));
+        assert_eq!(s.backoff_until_unix, 0, "no back-off");
+        assert_eq!(s.quota.as_ref().unwrap().estimate, 2 * GIB);
+    }
+    assert_eq!(g.last, a.last);
+    let alerts = rig.env.alerts.lock().unwrap().clone();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].kind, AlertKind::DriveFull);
 }
 
 // ===== round 2 ===================================================================================

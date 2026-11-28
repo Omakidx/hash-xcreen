@@ -162,7 +162,7 @@ waiters and a 10 s wait). `Ping` is answered at once, at most 10 times a second.
 | DestroyDesktop | implemented |
 | Uninstall | implemented, narrowed to what privd created (see "Uninstall"); the CLI removes units, credentials, binaries and gatewayd's state |
 | ResetLockout, EnrolOwnerKey | implemented |
-| BackupRun, BackupCancel, BackupStatus, ListBackups, VerifyBackup, PruneBackups, RestoreStart, RestoreStatus, DiscardRestore | implemented over the job runner (ipc.md 6.14, W5b-1; `cmd/backup.rs`; see "The backup job runner"); `SetClientPresence` and the upload cap and quota check are W5b-2 |
+| BackupRun, BackupCancel, BackupStatus, ListBackups, VerifyBackup, PruneBackups, RestoreStart, RestoreStatus, DiscardRestore, SetClientPresence | implemented over the job runner (ipc.md 6.14, W5b-1 and W5b-2; `cmd/backup.rs`; see "The backup job runner"); `SetClientPresence` feeds the upload cap and a `BACKUP` runs the quota check first (ipc.md 29) |
 | UpgradeIncus, BeginSecretUpload, SetBackupSchedule, SetBackupCredentials, RestoreConfirm, GenerateRecoveryKey | `UNIMPLEMENTED` (reserved) |
 | PepperVerify, PepperEnrol, RecordEvent | implemented |
 
@@ -182,10 +182,12 @@ watch them and read the records, and no request cancel ever cancels a job.
 | `JobRunner::start(JobRequest)` | admission, then the job runs in the background; returns a `JobHandle` (`status`, `watch`, `progress`, `cancel`, `finished`) |
 | `Daemon::recover_backups()` | crash recovery; `serve` starts it, and `start` refuses jobs until it has finished |
 | `Daemon::backup_teardown(desktops)` | what `DestroyDesktop` and `Uninstall` run first: cancels the active job, removes helpers, restore targets (all of them), sockets and records |
+| `JobRunner::set_client_presence`, `upload_status`, `quota` | the upload cap (client presence, the rate, the estimate; `backup/upload.rs`) and the last quota the `BACKUP` check read (ipc.md 29) |
 | `BackupHost`, `BackupEnv` | the seams (Incus and systemd; audit, flags, alerts, the desktop lock), faked in `privd::backup::testing` |
 
 Files, all under `/var/lib/hx/backup/` (root, 0700; every write atomic): `server-id` (32 hex digits),
-and per desktop `job.json` (the slot's record, present only while a job runs or its cleanup
+`uplink.json` (the smoothed uplink estimate behind the upload cap; absent or unreadable means no
+estimate), and per desktop `job.json` (the slot's record, present only while a job runs or its cleanup
 failed), `completed.json` (the backups privd completed: the **only** input of retention),
 `resume.json` (a kept restore target), `backoff.json` (writing jobs are refused until then) and
 `history.json` (the last finished job of each kind and the last successful check, what `BackupStatus`
