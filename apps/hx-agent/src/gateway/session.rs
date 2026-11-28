@@ -399,7 +399,12 @@ async fn presence_loop(
         let changed = match wait {
             None if resend => {
                 resend = false;
-                held = *rx.borrow_and_update();
+                let now_held = *rx.borrow_and_update();
+                if now_held != held {
+                    // A different state starts its own tries.
+                    failed = 0;
+                }
+                held = now_held;
                 None
             }
             Some(d) => tokio::select! {

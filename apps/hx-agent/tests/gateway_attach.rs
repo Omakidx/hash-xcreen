@@ -224,10 +224,11 @@ async fn privd_failing_on_presence_never_affects_the_session() {
     assert!(eventually(|| async { env.gw.sessions().has_active_client().await }).await);
 }
 
-/// A call that times out may still land at privd later: the current state is sent again at once,
-/// without waiting for the refresh, so a stalled `true` behind a later `false` cannot stand.
+/// A call that times out is followed at once by the current state, without waiting for the
+/// refresh or the retry. (This is the immediate resend only: it does not order a stalled `true`
+/// behind a later `false`, which ipc.md section 29 records as an accepted residual risk.)
 #[tokio::test]
-async fn a_timed_out_presence_call_is_followed_at_once_by_the_current_state() {
+async fn a_timed_out_presence_call_is_resent_at_once_with_the_current_state() {
     let env = Env::start_with(EnvOptions {
         presence_refresh_ms: Some(60_000),
         presence_timeout_ms: Some(150),
