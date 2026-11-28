@@ -27,12 +27,12 @@
 //!   delay, round after round;
 //! * a fifth job, which must be refused `RelayBusy` (`BUSY` on the wire);
 //! * 8 concurrent requests to a fake Incus socket through `hx_provision::incus::Client` (the real
-//!   client over `UnixTransport`), each answered with a body at the 32 MiB cap. Eight is what the
+//!   client over `UnixTransport`), each answered with a body at the cap of `MAX_BODY` (4 MiB since W5b-3). Eight is what the
 //!   real code path allows: at most 4 gateway and 4 admin connections (`MAX_CONNECTIONS_PER_ROLE`),
 //!   one command at a time on each. The fake holds the 8 responses back until all 8 have arrived,
 //!   so that the 8 bodies are held at once, round after round.
 //!
-//! Incus mode `list` (default) calls `Client::list_images()` on a body of 32 MiB of image records:
+//! Incus mode `list` (default) calls `Client::list_images()` on a body of image records the size of the cap:
 //! the body is collected, parsed into a `serde_json::Value`, cloned and decoded, which is what
 //! privd really does with a listing. Mode `raw` stops at the transport (the body only). Both are
 //! reported, because decision 24's estimate counted the bodies only.
@@ -41,7 +41,7 @@
 //!
 //! `HX_MEASURE_ROUNDS` (default 3): writes per slot per job, so each job relays `4 * rounds` writes.
 //! `HX_MEASURE_INCUS` (`list`, `raw` or `off`; default `list`). `HX_MEASURE_RELAY` (`on` or `off`;
-//! default `on`). `HX_MEASURE_INCUS_ROUNDS` (default 6): rounds of 8 requests, when no relay runs (with the relay the Incus load lasts as long as the jobs). `HX_MEASURE_INCUS_MIB` (default 32, at most 32): the size of the Incus body.
+//! default `on`). `HX_MEASURE_INCUS_ROUNDS` (default 6): rounds of 8 requests, when no relay runs (with the relay the Incus load lasts as long as the jobs). `HX_MEASURE_INCUS_MIB` (default and at most the cap, `MAX_BODY`, in MiB): the size of the Incus body.
 //!
 //! # Reading the figures
 //!
@@ -86,10 +86,11 @@ const WRITES: usize = 4;
 const READS: usize = 4;
 /// Concurrent Incus requests: 4 gateway + 4 admin connections.
 const INCUS_CONCURRENCY: usize = 8;
-/// The Incus body cap of `hx_provision::incus::MAX_BODY` (32 MiB), with a little headroom for the
+/// The Incus body cap of `hx_provision::incus::MAX_BODY` (4 MiB), with a little headroom for the
 /// envelope. `HX_MEASURE_INCUS_MIB` measures a smaller body (what a lower cap would cost).
 fn incus_body() -> usize {
-    (env_usize("HX_MEASURE_INCUS_MIB", 32).min(32) * MIB).saturating_sub(4096)
+    let cap_mib = hx_provision::incus::MAX_BODY / MIB;
+    (env_usize("HX_MEASURE_INCUS_MIB", cap_mib).min(cap_mib) * MIB).saturating_sub(4096)
 }
 const JOBS: usize = 4;
 const MARK: &str = "@@";
@@ -921,7 +922,7 @@ fn privd_memory_worst_case() {
     }
     // The fake Incus.
     let listing = Arc::new(image_listing(incus_body()));
-    assert!(listing.len() <= 32 * MIB);
+    assert!(listing.len() <= hx_provision::incus::MAX_BODY);
     let incus_listener = UnixListener::bind(p.join("incus.sock")).unwrap();
     {
         let gate = Arc::new(Gate {

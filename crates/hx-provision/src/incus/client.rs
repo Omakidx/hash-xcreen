@@ -125,7 +125,7 @@ pub(crate) fn parse_envelope(status: u16, body: &[u8]) -> Result<Envelope, Incus
             t
         }
     };
-    let v: Value = match serde_json::from_slice(body) {
+    let mut v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(_) if status >= 400 => {
             return Err(IncusError::Api {
@@ -168,7 +168,10 @@ pub(crate) fn parse_envelope(status: u16, body: &[u8]) -> Result<Envelope, Incus
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        metadata: v.get("metadata").cloned().unwrap_or(Value::Null),
+        metadata: v
+            .get_mut("metadata")
+            .map(Value::take)
+            .unwrap_or(Value::Null),
     })
 }
 

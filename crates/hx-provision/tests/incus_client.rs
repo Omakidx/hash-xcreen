@@ -428,6 +428,38 @@ async fn exec_never_records_output_and_returns_only_the_status() {
     );
 }
 
+/// A sync envelope of exactly `len` bytes whose metadata is an empty list (padded with spaces).
+fn padded_listing(len: usize) -> String {
+    let head = r#"{"type":"sync","status":"Success","status_code":200,"metadata":[]"#;
+    format!("{head}{}}}", " ".repeat(len - head.len() - 1))
+}
+
+#[tokio::test]
+async fn a_json_answer_over_the_4_mib_cap_is_refused_cleanly_and_one_at_the_cap_is_read() {
+    let cap = hx_provision::incus::MAX_BODY;
+    assert_eq!(cap, 4 * 1024 * 1024);
+    let fake = Fake::start().await;
+    let key = "GET /1.0/images?recursion=1";
+    fake.with(|s| {
+        s.overrides.insert(key.into(), (200, padded_listing(cap)));
+    });
+    let c = fake.client();
+    assert!(c.list_images().await.unwrap().is_empty(), "at the cap");
+    fake.with(|s| {
+        s.overrides
+            .insert(key.into(), (200, padded_listing(cap + 1)));
+    });
+    assert_eq!(
+        c.list_images().await.unwrap_err(),
+        IncusError::TooLarge { limit: cap }
+    );
+    // The client is still usable after the refusal.
+    fake.with(|s| {
+        s.overrides.insert(key.into(), (200, padded_listing(100)));
+    });
+    assert!(c.list_images().await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn read_and_delete_file_are_bounded_and_missing_is_not_an_error() {
     let fake = Fake::start().await;
