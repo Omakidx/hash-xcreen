@@ -46,7 +46,7 @@ flowchart TD
    - Schedule: every 12h, every 24h, or off; backup times (for example 03:00 and 15:00).
    - Retention: defaults shown, editable (every 12h keeps one backup in each of the 14 most recent 12-hour windows that have one, 4 weekly and 6 monthly; every 24h keeps 7 daily, 4 weekly and 6 monthly, architecture §9.7).
    - Estimated size: "About 6.2 GB first backup, then about 50–300 MB per backup", with a warning if Drive does not have room.
-   - **Recovery key**: shown once. The user saves it and re-types a few of its words to continue.
+   - **Recovery key**: shown once. The user saves it and re-types a few of its groups (six groups of five characters) to continue.
 6. **Resources**: CPU, memory and disk sliders limited to what the server has. Advanced: port, and a domain (recorded only for now). *Enable web access* is a Phase 3 control and is hidden in Phase 1.
 7. **Review**: a summary of every choice; **Install**.
 8. **Progress**: a checklist of **ten grouped rows** (the installer's 19 stages grouped, the real stage ids in small grey text) with the current one animated, a step with no percentage shown as an indeterminate bar, an expandable log, and the image path chosen and why ("Using prebuilt image (about 4 min)" or "Building on the server: release host unreachable (about 12 min)"; the reason comes from the server's reason code, architecture §4.3). The window can be closed: the install continues on the server.
