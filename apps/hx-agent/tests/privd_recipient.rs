@@ -209,6 +209,12 @@ async fn enrol_owner_key_refuses_low_order_and_non_canonical_keys() {
         let (code, _, message) = err(&r);
         assert_eq!(code, ErrorCode::InvalidArgument, "{name}: {r:?}");
         assert!(message.contains("public_key"), "{name}: {message}");
+        // A non-canonical encoding is not called a low-order point, and the other way round.
+        assert_eq!(
+            message.contains("low-order"),
+            !name.contains("non-canonical") && !name.contains("bit 255"),
+            "{name}: {message}"
+        );
         assert!(
             !h.dir.path().join("state/owner-key").exists(),
             "{name}: a refused key must not be written"
@@ -277,7 +283,12 @@ async fn an_invalid_enrolled_key_at_start_is_treated_as_not_enrolled_and_can_be_
         // privd keeps running; the file is still there, so enrolling needs `replace`...
         let good = OwnerSecretKey::generate().unwrap().public_key();
         let r = run(&h, Role::Admin, enrol(good.as_bytes(), false)).await;
-        assert_eq!(err(&r).0, ErrorCode::FailedPrecondition, "{name}");
+        let (code, _, message) = err(&r);
+        assert_eq!(code, ErrorCode::FailedPrecondition, "{name}");
+        assert!(
+            message.contains("owner-key file exists") && message.contains("use replace"),
+            "{message}"
+        );
         // ...which repairs it.
         let r = run(&h, Role::Admin, enrol(good.as_bytes(), true)).await;
         assert!(

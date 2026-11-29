@@ -427,6 +427,12 @@ pub fn missing_privd_credentials(paths: &paths::Paths) -> Vec<String> {
         .collect()
 }
 
+fn drive_socket_warning(name: &str, why: &str) -> String {
+    format!(
+        "{name} is not enabled: {why}. Google Drive backups need a release with a valid drive-client.json; run the installer again after updating"
+    )
+}
+
 /// Done-check of `units`: files, enablement, activity, privd answering, the socket's port.
 pub fn units_check(ctx: &mut Ctx<'_>) -> Result<bool> {
     for f in unit_rows() {
@@ -449,19 +455,26 @@ pub fn units_check(ctx: &mut Ctx<'_>) -> Result<bool> {
                 }
             }
             Enable::NowIfDriveClient => {
-                // A valid client file means the socket must be on; without one there is nothing
-                // to check (it stays off, and the run warns).
-                if drive_client_status(ctx).is_ok()
-                    && (!systemctl_ok(ctx, &["is-enabled", "--quiet", f.name])
-                        || !systemctl_ok(ctx, &["is-active", "--quiet", f.name]))
-                {
-                    return Ok(false);
+                // The socket follows the client file on every run (docs/ipc.md 24): a valid file
+                // means it must be enabled and active; an invalid or missing one means it must
+                // be off. A socket in the wrong state makes the stage run; one that is already off
+                // gets the warning here, because the stage is then skipped.
+                let on = systemctl_ok(ctx, &["is-enabled", "--quiet", f.name])
+                    && systemctl_ok(ctx, &["is-active", "--quiet", f.name]);
+                let any = on
+                    || systemctl_ok(ctx, &["is-enabled", "--quiet", f.name])
+                    || systemctl_ok(ctx, &["is-active", "--quiet", f.name]);
+                match drive_client_status(ctx) {
+                    Ok(()) if !on => return Ok(false),
+                    Ok(()) => {}
+                    Err(_) if any => return Ok(false),
+                    Err(why) => ctx.warn("units", &drive_socket_warning(f.name, &why)),
                 }
             }
             Enable::No => {}
         }
     }
-    if ctx.state.created.socket_port != ctx.opts.port {
+    if ctx.state.created.socket_port != ctx.opts.port || ctx.state.privd_restart_needed {
         return Ok(false);
     }
     Ok(ctx.daemons.hello().is_ok() && ctx.daemons.host_info().is_ok())
@@ -481,10 +494,22 @@ pub fn units_run(ctx: &mut Ctx<'_>) -> Result<Outcome> {
         )));
     }
     ensure_dir(&ctx.paths.at(paths::UNIT_DIR), 0o755)?;
+    // A running privd reads its unit's credentials only at start: it is restarted when the unit
+    // text changes or a credential was sealed since (the credentials stage sets the flag).
+    let privd_unit_changed = units::find("hx-privd.service")
+        .is_some_and(|u| !file_matches(ctx, &system_path(u), u.text.as_bytes(), 0o644));
     for f in unit_rows() {
         put(ctx, &system_path(f), f.text.as_bytes(), 0o644)?;
     }
     ctx.run_ok(Call::new(Tool::Systemctl, &["daemon-reload"]))?;
+    // `try-restart` leaves a stopped privd alone (the enable below starts it with the new
+    // credentials) and restarts a running one.
+    let restart_privd = privd_unit_changed || ctx.state.privd_restart_needed;
+    if restart_privd {
+        ctx.run_ok(
+            Call::new(Tool::Systemctl, &["try-restart", "hx-privd.service"]).timeout_secs(120),
+        )?;
+    }
     for f in unit_rows() {
         match f.enable {
             Enable::Now => {
@@ -501,13 +526,13 @@ pub fn units_run(ctx: &mut Ctx<'_>) -> Result<Outcome> {
                         Call::new(Tool::Systemctl, &["enable", "--now", f.name]).timeout_secs(120),
                     )?;
                 }
-                Err(why) => ctx.warn(
-                    "units",
-                    &format!(
-                        "{} was installed but not enabled: {why}. Google Drive backups need a release with a valid drive-client.json; run the installer again after updating",
-                        f.name
-                    ),
-                ),
+                Err(why) => {
+                    // A socket that was enabled by an earlier release is turned off again.
+                    let _ = ctx.run(
+                        Call::new(Tool::Systemctl, &["disable", "--now", f.name]).timeout_secs(120),
+                    );
+                    ctx.warn("units", &drive_socket_warning(f.name, &why));
+                }
             },
             Enable::No => {}
         }
@@ -526,6 +551,7 @@ pub fn units_run(ctx: &mut Ctx<'_>) -> Result<Outcome> {
     }
     ctx.state.created.socket_port = ctx.opts.port;
     wait_for_privd(ctx)?;
+    ctx.state.privd_restart_needed = false;
     Ok(Outcome::Done)
 }
 

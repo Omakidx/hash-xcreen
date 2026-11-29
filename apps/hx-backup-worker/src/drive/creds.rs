@@ -17,7 +17,7 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 /// Where the release ships the client file (ipc.md §29 a).
-pub const CLIENT_FILE: &str = "/usr/lib/hx/current/drive-client.json";
+pub const CLIENT_FILE: &str = hx_ipc::drive_client::CLIENT_FILE;
 /// The credential's name under `$CREDENTIALS_DIRECTORY` (`LoadCredentialEncrypted=drive-token:...`).
 pub const TOKEN_CREDENTIAL: &str = "drive-token";
 /// Largest client file.

@@ -174,6 +174,11 @@ pub struct InstallState {
     /// The 4-byte id of that key (docs/ipc.md decision 33).
     #[serde(default)]
     pub recipient_key_id: u32,
+    /// A credential was sealed (or the privd unit changed) and a running privd has not been
+    /// restarted since: privd reads its credentials only at start. The units stage restarts it
+    /// and clears the flag; its done-check is false while this is set.
+    #[serde(default)]
+    pub privd_restart_needed: bool,
     /// Results by stage id.
     pub stages: BTreeMap<String, StageRecord>,
     /// What was created.
@@ -202,6 +207,7 @@ impl InstallState {
             server_public_key: String::new(),
             recipient_public_key: String::new(),
             recipient_key_id: 0,
+            privd_restart_needed: false,
             stages: BTreeMap::new(),
             created: Created::default(),
             desktop: None,

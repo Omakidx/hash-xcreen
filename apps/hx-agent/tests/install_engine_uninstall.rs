@@ -1020,7 +1020,14 @@ fn uninstall_disables_the_sealing_socket_and_removes_its_units_and_every_credent
             assert!(exists(&m, f), "keep={keep}: {f} is installed before");
         }
         m.runner.calls.clear();
-        ok(uninstall(&mut m, keep, 0).0);
+        let rep = ok(uninstall(&mut m, keep, 0).0);
+        assert!(
+            rep.notes
+                .iter()
+                .any(|n| n.contains("backup-key.cred") && n.contains("recovery key")),
+            "keep={keep}: {:?}",
+            rep.notes
+        );
         for gone in [
             "/usr/local/lib/systemd/system/hx-credseal.socket",
             "/usr/local/lib/systemd/system/hx-credseal@.service",

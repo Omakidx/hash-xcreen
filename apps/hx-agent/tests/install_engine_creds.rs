@@ -512,3 +512,200 @@ fn a_drive_socket_that_was_stopped_is_started_again_when_the_client_file_is_vali
     assert_eq!(stage_state(&m, "units"), "done");
     assert!(m.runner.active.contains("hx-drive.socket"));
 }
+
+// ----- review round 1 ---------------------------------------------------------------------------
+
+fn privd_restarts(m: &Machine) -> usize {
+    m.runner
+        .calls
+        .iter()
+        .filter(|c| {
+            c.tool == Tool::Systemctl
+                && matches!(
+                    c.args.first().map(String::as_str),
+                    Some("restart" | "try-restart")
+                )
+                && c.args.iter().any(|a| a == "hx-privd.service")
+        })
+        .count()
+}
+
+fn call_index(m: &Machine, line: &str) -> usize {
+    m.runner
+        .calls
+        .iter()
+        .position(|c| c.line() == line)
+        .unwrap_or_else(|| panic!("no call `{line}`"))
+}
+
+#[test]
+fn a_phase_1_host_rerun_restarts_privd_after_the_new_unit_and_credentials_are_written() {
+    let (mut m, _d) = installed_with(None);
+    // Make it look like a Phase 1 host: the old unit text without the two new lines, a running
+    // privd, no recipient key in the state, and neither new credential on disk.
+    let unit_path = path(&m, "/usr/local/lib/systemd/system/hx-privd.service");
+    let old: String = std::fs::read_to_string(&unit_path)
+        .unwrap()
+        .lines()
+        .filter(|l| {
+            !l.starts_with("LoadCredentialEncrypted=backup-key:")
+                && !l.starts_with("LoadCredentialEncrypted=privd-recipient:")
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(&unit_path, old).unwrap();
+    for n in ["backup-key", "privd-recipient"] {
+        std::fs::remove_file(path(&m, &cred(n))).unwrap();
+    }
+    let sp = path(&m, "/var/lib/hx/install-state.json");
+    let mut st: serde_json::Value = serde_json::from_slice(&std::fs::read(&sp).unwrap()).unwrap();
+    st.as_object_mut().unwrap().remove("recipient_public_key");
+    st.as_object_mut().unwrap().remove("recipient_key_id");
+    std::fs::write(&sp, serde_json::to_vec(&st).unwrap()).unwrap();
+    assert!(m.runner.active.contains("hx-privd.service"));
+
+    let restarts_before = m.runner.shared.borrow().privd_restarts;
+    assert_eq!(rerun(&mut m), 0, "{}", String::from_utf8_lossy(&m.err));
+    assert_eq!(
+        encrypts(&m),
+        ["--name=backup-key", "--name=privd-recipient"]
+    );
+    assert_eq!(
+        m.runner.shared.borrow().privd_restarts,
+        restarts_before + 1,
+        "a running privd is restarted so that it loads the new credentials"
+    );
+    // After the unit was written and systemd reloaded, and before the run ends.
+    let reload = call_index(&m, "systemctl daemon-reload");
+    let restart = call_index(&m, "systemctl try-restart hx-privd.service");
+    assert!(reload < restart);
+    // The flag is cleared, and the new unit is in place with both lines.
+    let st = m.state().unwrap();
+    assert!(!st.privd_restart_needed);
+    assert!(!st.recipient_public_key.is_empty());
+    let unit = std::fs::read_to_string(&unit_path).unwrap();
+    assert!(unit.contains("LoadCredentialEncrypted=privd-recipient:"));
+    // The result and the credential agree.
+    let want = RecipientSecretKey::from_bytes(&plain(&m, "privd-recipient"))
+        .unwrap()
+        .public_key();
+    assert_eq!(m.result()["recipient_public_key"], hex(want.as_bytes()));
+}
+
+#[test]
+fn a_regenerated_credential_alone_restarts_privd_and_an_unchanged_host_does_not() {
+    let (mut m, _d) = installed_with(None);
+    assert_eq!(rerun(&mut m), 0);
+    assert_eq!(privd_restarts(&m), 0, "nothing changed: no restart");
+    assert!(
+        m.runner
+            .calls
+            .iter()
+            .all(|c| c.args.first().map(String::as_str) != Some("try-restart"))
+    );
+    // A credential regenerated after a loss: the running privd still has the old key.
+    std::fs::remove_file(path(&m, &cred("privd-recipient"))).unwrap();
+    assert_eq!(rerun(&mut m), 0);
+    assert_eq!(encrypts(&m), ["--name=privd-recipient"]);
+    assert_eq!(privd_restarts(&m), 1);
+    assert!(!m.state().unwrap().privd_restart_needed);
+    // And the run after that changes nothing again.
+    assert_eq!(rerun(&mut m), 0);
+    assert_eq!(privd_restarts(&m), 0);
+}
+
+#[test]
+fn only_a_clean_absence_lets_a_credential_be_generated() {
+    for name in ["backup-key", "privd-recipient"] {
+        let (mut m, _d) = installed_with(None);
+        let p = path(&m, &cred(name));
+        std::fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/elsewhere", &p).unwrap();
+        assert_ne!(rerun(&mut m), 0, "{name}: a dangling link");
+        assert_eq!(m.result()["stage"], "credentials");
+        assert!(encrypts(&m).is_empty(), "{name}: nothing was generated");
+        assert!(
+            std::fs::symlink_metadata(&p)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{name}: the link is left alone"
+        );
+        assert!(!exists(&m, &format!("{}.tmp", cred(name))));
+        // A directory at the path is not absence either.
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        assert_ne!(rerun(&mut m), 0, "{name}: a directory");
+        assert!(encrypts(&m).is_empty());
+    }
+}
+
+#[test]
+fn a_missing_backup_key_is_never_made_again_while_a_repository_may_exist() {
+    for (what, make) in [
+        ("keys.json", "/var/lib/hx/backup/main/keys.json"),
+        ("drive-token.cred", "/etc/hx/creds/drive-token.cred"),
+    ] {
+        let (mut m, _d) = installed_with(None);
+        let p = path(&m, make);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"{}").unwrap();
+        std::fs::remove_file(path(&m, &cred("backup-key"))).unwrap();
+        assert_ne!(rerun(&mut m), 0, "{what}");
+        let r = m.result();
+        assert_eq!(r["stage"], "credentials", "{what}");
+        let msg = r["message"].as_str().unwrap();
+        assert!(
+            msg.contains("recovery key") && msg.contains("repository"),
+            "{msg}"
+        );
+        assert!(encrypts(&m).is_empty(), "{what}: nothing was generated");
+        assert!(
+            !exists(&m, &cred("backup-key")),
+            "{what}: nothing was created"
+        );
+        // The other credentials are untouched.
+        assert!(exists(&m, &cred("privd-recipient")));
+    }
+    // Without any sign of a repository the missing key is made (a Phase 1 host).
+    let (mut m, _d) = installed_with(None);
+    std::fs::remove_file(path(&m, &cred("backup-key"))).unwrap();
+    assert_eq!(rerun(&mut m), 0);
+    assert!(exists(&m, &cred("backup-key")));
+}
+
+#[test]
+fn the_drive_socket_follows_the_client_file_in_both_directions_on_every_run() {
+    let (mut m, _d) = installed_with(Some(GOOD_CLIENT));
+    assert!(m.runner.enabled.contains("hx-drive.socket"));
+    // The file becomes invalid (a bad release): the socket is turned off and the run warns.
+    let p = path(&m, paths::DRIVE_CLIENT);
+    std::fs::write(&p, b"{\"client_id\":\"x\"}").unwrap();
+    assert_eq!(rerun(&mut m), 0, "{}", String::from_utf8_lossy(&m.err));
+    assert_eq!(stage_state(&m, "units"), "done");
+    assert!(!m.runner.enabled.contains("hx-drive.socket"));
+    assert!(!m.runner.active.contains("hx-drive.socket"));
+    assert!(
+        warnings(&m)
+            .iter()
+            .any(|w| w.contains("hx-drive.socket") && w.contains("not valid"))
+    );
+    // And it warns on every later run, with the stage skipped.
+    assert_eq!(rerun(&mut m), 0);
+    assert_eq!(stage_state(&m, "units"), "skip");
+    assert!(
+        warnings(&m)
+            .iter()
+            .any(|w| w.contains("hx-drive.socket") && w.contains("not valid")),
+        "{:?}",
+        warnings(&m)
+    );
+    // A valid file turns it on again.
+    std::fs::write(&p, GOOD_CLIENT).unwrap();
+    assert_eq!(rerun(&mut m), 0);
+    assert_eq!(stage_state(&m, "units"), "done");
+    assert!(
+        m.runner.enabled.contains("hx-drive.socket") && m.runner.active.contains("hx-drive.socket")
+    );
+    assert!(warnings(&m).iter().all(|w| !w.contains("hx-drive.socket")));
+}

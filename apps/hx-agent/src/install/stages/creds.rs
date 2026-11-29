@@ -46,6 +46,62 @@ fn cred_abs(name: &str) -> String {
     format!("{}/{name}.cred", paths::CREDS_DIR)
 }
 
+/// Whether the file at `p` is there. **Only a clean `NotFound` is absence** (the one case in which
+/// a credential may be generated): a dangling or foreign link, a directory, a device or any other
+/// error fails the stage instead, so that "never regenerate" cannot be bypassed by a path that
+/// merely looks missing. The message names the file, never content.
+fn present(p: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_file() => Ok(true),
+        Ok(_) => Err(InstallError::internal(format!(
+            "{} is not a regular file; the installer will not replace it or generate a new credential in its place",
+            p.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(InstallError::internal(format!(
+            "cannot examine {} ({}); refusing to generate a credential in its place",
+            p.display(),
+            e.kind()
+        ))),
+    }
+}
+
+/// A new backup key is refused while a repository may exist: a key that does not open it locks
+/// the host out of its own backups. `drive-token.cred` or a `keys.json` of any desktop is the sign
+/// (docs/architecture.md 5.7).
+fn refuse_new_backup_key_if_a_repository_may_exist(ctx: &Ctx<'_>) -> Result<()> {
+    let remedy = "restore backup-key.cred from a copy, or install on a fresh server and restore with the recovery key; the installer never makes a new backup key while a Drive repository may exist, because it could not open it";
+    if std::fs::symlink_metadata(ctx.paths.at(&cred_abs("drive-token"))).is_ok() {
+        return Err(InstallError::internal(format!(
+            "backup-key.cred is missing but drive-token.cred exists, so a backup repository may exist: {remedy}"
+        )));
+    }
+    let dir = ctx.paths.at("/var/lib/hx/backup");
+    match std::fs::read_dir(&dir) {
+        Ok(rd) => {
+            for e in rd {
+                let e = e.map_err(|e| {
+                    InstallError::internal(format!(
+                        "cannot read /var/lib/hx/backup ({}); refusing to make a new backup key",
+                        e.kind()
+                    ))
+                })?;
+                if std::fs::symlink_metadata(e.path().join("keys.json")).is_ok() {
+                    return Err(InstallError::internal(format!(
+                        "backup-key.cred is missing but a repository record (keys.json) exists: {remedy}"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(InstallError::internal(format!(
+            "cannot read /var/lib/hx/backup ({}); refusing to make a new backup key",
+            e.kind()
+        ))),
+    }
+}
+
 /// Seals `plain` as the credential `name`.
 fn seal(ctx: &mut Ctx<'_>, name: &str, plain: &[u8]) -> Result<()> {
     let fin = ctx.paths.at(&cred_abs(name));
@@ -69,7 +125,19 @@ fn seal(ctx: &mut Ctx<'_>, name: &str, plain: &[u8]) -> Result<()> {
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
     std::fs::File::open(&tmp)?.sync_all()?;
     std::fs::rename(&tmp, &fin)?;
+    // The rename is durable only once the directory is (a crash must not forget a credential that
+    // a later step already depends on).
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(ctx.paths.at(paths::CREDS_DIR))?
+            .sync_all()?;
+    }
     ctx.state.created_file(&cred_abs(name));
+    // A running privd reads its credentials only at start: the units stage restarts it.
+    ctx.state.privd_restart_needed = true;
     Ok(())
 }
 
@@ -219,7 +287,7 @@ fn migrate_pepper(ctx: &mut Ctx<'_>, key_path: &Path) -> Result<()> {
 pub fn run(ctx: &mut Ctx<'_>) -> Result<Outcome> {
     let key_path = ctx.paths.at(paths::PEPPER_KEY);
     let pepper_cred = ctx.paths.at(&cred_abs("pepper"));
-    match (key_path.exists(), pepper_cred.exists()) {
+    match (key_path.exists(), present(&pepper_cred)?) {
         (true, false) => migrate_pepper(ctx, &key_path)?,
         (true, true) => {
             let plain = unseal(ctx, "pepper")?;
@@ -243,7 +311,7 @@ pub fn run(ctx: &mut Ctx<'_>) -> Result<Outcome> {
         (false, true) => {}
     }
     let identity_cred = ctx.paths.at(&cred_abs("identity"));
-    let seed = if identity_cred.exists() {
+    let seed = if present(&identity_cred)? {
         unseal(ctx, "identity")?
     } else {
         let key = hx_crypto::IdentityKey::generate().map_err(|e| {
@@ -266,7 +334,7 @@ pub fn run(ctx: &mut Ctx<'_>) -> Result<Outcome> {
 
     // The backup key (docs/ipc.md 2): base64url text, never regenerated. An existing one is only
     // checked; one that is not what it should be fails the stage and is left alone.
-    if ctx.paths.at(&cred_abs("backup-key")).exists() {
+    if present(&ctx.paths.at(&cred_abs("backup-key")))? {
         let v = unseal(ctx, "backup-key")?;
         if !is_backup_key_text(&v) {
             return Err(InstallError::internal(
@@ -274,13 +342,14 @@ pub fn run(ctx: &mut Ctx<'_>) -> Result<Outcome> {
             ));
         }
     } else {
+        refuse_new_backup_key_if_a_repository_may_exist(ctx)?;
         let raw = random32()?;
         let text = base64url(&*raw);
         seal(ctx, "backup-key", &text)?;
     }
 
     // privd's sealing key (decision 34): the X25519 secret, 32 bytes. Its public half is kept.
-    let recipient = if ctx.paths.at(&cred_abs("privd-recipient")).exists() {
+    let recipient = if present(&ctx.paths.at(&cred_abs("privd-recipient")))? {
         let v = unseal(ctx, "privd-recipient")?;
         if v.len() != LEN {
             return Err(InstallError::internal(

@@ -32,7 +32,7 @@ pub const ETC_HX: &str = "/etc/hx";
 /// Sealed credentials.
 pub const CREDS_DIR: &str = "/etc/hx/creds";
 /// The Drive helper's OAuth client, shipped by the release (docs/ipc.md section 29 a).
-pub const DRIVE_CLIENT: &str = "/usr/lib/hx/current/drive-client.json";
+pub const DRIVE_CLIENT: &str = hx_ipc::drive_client::CLIENT_FILE;
 /// gatewayd's configuration.
 pub const GATEWAYD_TOML: &str = "/etc/hx/gatewayd.toml";
 /// privd's policy file.

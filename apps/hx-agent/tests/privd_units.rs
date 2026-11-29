@@ -432,9 +432,17 @@ fn the_credseal_instance_runs_one_fixed_command_with_the_documented_hardening() 
         ("LimitCORE", "0"),
         ("MemoryMax", "64M"),
         ("RuntimeMaxSec", "20"),
+        ("CollectMode", "inactive-or-failed"),
+        ("PrivateIPC", "yes"),
     ] {
         assert_eq!(one(&u, "Service", k), v, "{k}");
     }
+    // The agent's own directories are out of sight (systemd-creds needs the credential store key
+    // and the TPM, not these).
+    assert_eq!(
+        words(&u, "Service", "InaccessiblePaths"),
+        ["/etc/hx", "/var/lib/hx", "/var/lib/hx-gatewayd", "/home"]
+    );
     // It writes nothing and installs nothing: no writable path, no [Install] section.
     assert!(!s.contains_key("ReadWritePaths"));
     assert!(!u.contains_key("Install"));

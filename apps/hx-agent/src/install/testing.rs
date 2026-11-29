@@ -291,6 +291,15 @@ impl FakeRunner {
                 }
                 Self::ok("")
             }
+            "try-restart" => {
+                // Restarts only a unit that is running (a stopped one stays stopped).
+                for u in &units {
+                    if self.active.contains(u) && u == "hx-privd.service" {
+                        self.shared.borrow_mut().privd_restarts += 1;
+                    }
+                }
+                Self::ok("")
+            }
             "is-enabled" => {
                 if units.iter().all(|u| self.enabled.contains(u)) {
                     Self::ok("enabled\n")

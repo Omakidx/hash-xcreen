@@ -697,6 +697,9 @@ pub fn run(
             "the Zabbly apt repository stays; remove it with: rm /etc/apt/keyrings/hx-zabbly.asc /etc/apt/sources.list.d/hx-zabbly-incus.sources && apt-get update".into(),
         );
     }
+    report.notes.push(
+        "the sealed backup key (backup-key.cred) was removed with /etc/hx: Google Drive backups made by this server can be restored only with the recovery key".into(),
+    );
     if keep_desktop {
         report.notes.push(
             "the desktop, its pool, the host firewall and its units were kept; see the manual steps for removing them later".into(),

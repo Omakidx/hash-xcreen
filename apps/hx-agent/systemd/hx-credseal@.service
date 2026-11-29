@@ -32,6 +32,7 @@ User=root
 Group=root
 UMask=0077
 RuntimeMaxSec=20
+CollectMode=inactive-or-failed
 
 CapabilityBoundingSet=CAP_DAC_OVERRIDE
 NoNewPrivileges=yes
@@ -58,5 +59,7 @@ ProtectClock=yes
 ProtectHostname=yes
 ProtectProc=invisible
 KeyringMode=private
+PrivateIPC=yes
+InaccessiblePaths=/etc/hx /var/lib/hx /var/lib/hx-gatewayd /home
 LimitCORE=0
 MemoryMax=64M

@@ -17,6 +17,9 @@ use std::fmt;
 
 use zeroize::Zeroizing;
 
+/// Where the release ships the client file (docs/ipc.md section 29 a): read by the Drive helper
+/// and checked by the installer.
+pub const CLIENT_FILE: &str = "/usr/lib/hx/current/drive-client.json";
 /// Largest file, in bytes.
 pub const MAX_FILE_BYTES: usize = 4096;
 /// Longest value, in bytes.

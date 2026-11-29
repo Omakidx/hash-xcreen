@@ -52,15 +52,16 @@ pub fn enrol_owner_key<T: Transport + Clone + 'static>(
         SealedError::LowOrderKey => {
             CmdError::invalid("enrol_owner_key.public_key: a low-order point is not a key")
         }
-        _ => {
-            CmdError::invalid("enrol_owner_key.public_key: 32 bytes, a canonical X25519 public key")
-        }
+        SealedError::InvalidKey => CmdError::invalid(
+            "enrol_owner_key.public_key: not 32 bytes or not a canonical X25519 encoding",
+        ),
+        _ => CmdError::invalid("enrol_owner_key.public_key: not a usable X25519 public key"),
     })?;
     let path = d.store.path("owner-key");
     if path.exists() && !r.replace {
         return Err(CmdError::precondition(
             pb::ErrorDetail::Unspecified,
-            "an owner key is already enrolled; pass replace to change it",
+            "an owner-key file exists (it may be invalid; use replace)",
         ));
     }
     write_atomic(&path, &r.public_key, 0o644)?;

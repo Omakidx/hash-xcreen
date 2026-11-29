@@ -110,14 +110,14 @@ pub(super) fn run(
     if keep_desktop {
         confirm(
             env,
-            "This removes the agent: its units, sockets, binaries, credentials, device registry and the port rule. The desktop, its data, the host firewall and the sysctl file stay, so the desktop keeps running but nothing can connect to it any more.",
+            "This removes the agent: its units, sockets, binaries, credentials, device registry and the port rule. The desktop, its data, the host firewall and the sysctl file stay, so the desktop keeps running but nothing can connect to it any more. The sealed backup key is removed with the credentials: Google Drive backups made by this server can afterwards be restored only with the recovery key.",
             "uninstall",
             yes,
         )?;
     } else {
         confirm(
             env,
-            "This removes the agent AND PERMANENTLY DELETES the desktop, all its snapshots and everything in it, then the pool, network and firewall objects hash-xcreen created. It cannot be undone.",
+            "This removes the agent AND PERMANENTLY DELETES the desktop, all its snapshots and everything in it, then the pool, network and firewall objects hash-xcreen created. It cannot be undone. The sealed backup key goes too: Google Drive backups made by this server can afterwards be restored only with the recovery key.",
             "destroy",
             yes,
         )?;
