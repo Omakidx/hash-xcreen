@@ -163,7 +163,7 @@ waiters and a 10 s wait). `Ping` is answered at once, at most 10 times a second.
 | Uninstall | implemented, narrowed to what privd created (see "Uninstall"); the CLI removes units, credentials, binaries and gatewayd's state |
 | ResetLockout, EnrolOwnerKey | implemented |
 | BackupRun, BackupCancel, BackupStatus, ListBackups, VerifyBackup, PruneBackups, RestoreStart, RestoreStatus, DiscardRestore, SetClientPresence | implemented over the job runner (ipc.md 6.14, W5b-1 and W5b-2; `cmd/backup.rs`; see "The backup job runner"); `SetClientPresence` feeds the upload cap and a `BACKUP` runs the quota check first (ipc.md 29) |
-| UpgradeIncus, BeginSecretUpload, SetBackupSchedule, SetBackupCredentials, RestoreConfirm, GenerateRecoveryKey | `UNIMPLEMENTED` (reserved) |
+| UpgradeIncus, BeginSecretUpload, SetBackupSchedule, SetBackupCredentials, RestoreConfirm, GenerateRecoveryKey, GetRecoveryKeyBox | `UNIMPLEMENTED` (reserved) |
 | PepperVerify, PepperEnrol, RecordEvent | implemented |
 
 ## The backup job runner
