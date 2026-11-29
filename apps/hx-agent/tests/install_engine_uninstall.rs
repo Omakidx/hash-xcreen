@@ -126,10 +126,15 @@ fn destroy_removes_everything_in_order() {
         "systemctl disable --now hx-drive.socket hx-drive.service",
     );
     assert!(u3 < drive, "{l:#?}");
+    // the sealing unit's socket likewise has a call of its own (W5c-2), and its instances are
+    // stopped with the fetchers
+    let credseal = index_of(&l, "systemctl disable --now hx-credseal.socket");
+    assert!(u3 < credseal, "{l:#?}");
     let fetch = index_of(
         &l,
-        "systemctl stop hx-update-fetcher@*.service hx-image-fetcher@*.service hx-drive.socket hx-drive.service",
+        "systemctl stop hx-update-fetcher@*.service hx-image-fetcher@*.service hx-credseal@*.service hx-drive.socket hx-drive.service",
     );
+    assert!(credseal < fetch, "{l:#?}");
     let user = index_of(&l, "userdel hx-gatewayd");
     let reload = index_of(&l, "systemctl daemon-reload");
     let failed = index_of(&l, "systemctl reset-failed");
@@ -987,4 +992,68 @@ fn uninstall_removes_our_legacy_out_route_rule_but_never_an_adopted_one() {
     std::fs::write(path(&m, paths::STATE_FILE), b"{ no").unwrap();
     ok(uninstall(&mut m, false, 0).0);
     assert!(m.runner.ufw_rules.is_empty());
+}
+
+// ----- W5c-2: the sealing unit and the new credentials -------------------------------------------
+
+/// What privd adds at run time under /etc/hx/creds: the Drive token and the copy kept as `.old`
+/// until a job proves the new one (docs/ipc.md 2.2).
+fn add_drive_token_files(m: &Machine) {
+    for f in ["drive-token.cred", "drive-token.cred.old"] {
+        std::fs::write(path(m, &format!("/etc/hx/creds/{f}")), b"sealed").unwrap();
+    }
+}
+
+#[test]
+fn uninstall_disables_the_sealing_socket_and_removes_its_units_and_every_credential() {
+    for keep in [false, true] {
+        let mut m = installed();
+        add_drive_token_files(&m);
+        for f in [
+            "/usr/local/lib/systemd/system/hx-credseal.socket",
+            "/usr/local/lib/systemd/system/hx-credseal@.service",
+            "/etc/hx/creds/backup-key.cred",
+            "/etc/hx/creds/privd-recipient.cred",
+            "/etc/hx/creds/drive-token.cred",
+            "/etc/hx/creds/drive-token.cred.old",
+        ] {
+            assert!(exists(&m, f), "keep={keep}: {f} is installed before");
+        }
+        m.runner.calls.clear();
+        ok(uninstall(&mut m, keep, 0).0);
+        for gone in [
+            "/usr/local/lib/systemd/system/hx-credseal.socket",
+            "/usr/local/lib/systemd/system/hx-credseal@.service",
+            "/usr/local/lib/systemd/system/hx-drive.socket",
+            "/usr/local/lib/systemd/system/hx-drive.service",
+            "/etc/hx/creds/pepper.cred",
+            "/etc/hx/creds/identity.cred",
+            "/etc/hx/creds/backup-key.cred",
+            "/etc/hx/creds/privd-recipient.cred",
+            "/etc/hx/creds/drive-token.cred",
+            "/etc/hx/creds/drive-token.cred.old",
+            "/etc/hx/creds",
+        ] {
+            assert!(!exists(&m, gone), "keep={keep}: {gone} should be gone");
+        }
+        let l = m.runner.lines();
+        index_of(&l, "systemctl disable --now hx-credseal.socket");
+        assert!(
+            l.iter()
+                .any(|x| x.starts_with("systemctl stop") && x.contains("hx-credseal@*.service")),
+            "the instances are stopped: {l:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_failure_to_disable_the_sealing_socket_does_not_stop_the_uninstall() {
+    // An install from before W5c-2 has no such unit: `systemctl disable` of it can fail, and the
+    // uninstall goes on (the call has its own line, like the Drive helper's).
+    let mut m = installed();
+    m.runner
+        .fail_on(Tool::Systemctl, "disable --now hx-credseal.socket", 1, None);
+    let rep = ok(uninstall(&mut m, false, 0).0);
+    assert_eq!(rep.ran, ["U1", "U2", "U3", "U4", "U5", "U6", "U7"]);
+    assert!(!exists(&m, "/etc/hx"));
 }

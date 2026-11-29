@@ -137,6 +137,11 @@ pub struct ResultOk {
     pub agent_version: String,
     /// Ed25519 public key, 64 hex.
     pub server_public_key: String,
+    /// privd's X25519 sealing key, 64 hex: the app pins it and seals its uploads to it
+    /// (docs/ipc.md 5.2, decision 34).
+    pub recipient_public_key: String,
+    /// The `u32` id of that key (docs/ipc.md decision 33).
+    pub key_id: u32,
     /// Global addresses of the host.
     pub addresses: Vec<String>,
     /// The public port.
@@ -415,6 +420,8 @@ mod tests {
             install_id: "a".repeat(32),
             agent_version: "0.1.0".into(),
             server_public_key: "b".repeat(64),
+            recipient_public_key: "c".repeat(64),
+            key_id: 0xdead_beef,
             addresses: vec!["2001:db8::1".into()],
             port: 443,
             desktop: Some(DesktopOut {
@@ -433,6 +440,12 @@ mod tests {
         };
         let (o, _) = run(true, |p| p.result_ok(&r));
         assert!(o.starts_with(r#"{"v":1,"t":"result","ok":true,"exit":0,"install_id":""#));
+        // The sealing key follows the identity key; the id is a JSON number (docs/architecture.md 5.8).
+        assert!(o.contains(&format!(
+            r#""server_public_key":"{}","recipient_public_key":"{}","key_id":3735928559,"addresses""#,
+            "b".repeat(64),
+            "c".repeat(64)
+        )));
         assert!(o.contains(
             r#""desktop":{"id":"main","path_taken":"BUILD","reason":"r","reason_code":"build_requested","warnings":[]}"#
         ));

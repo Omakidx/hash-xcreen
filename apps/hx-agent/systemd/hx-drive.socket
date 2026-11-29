@@ -7,8 +7,10 @@
 #
 # /run/hx comes from systemd-tmpfiles (tmpfiles.d/hx.conf), so the socket orders itself after it.
 #
-# Installed with the other units but NOT enabled by the installer: the Drive-connect flow enables
-# it once a token exists (there is nothing to serve before).
+# The installer enables this socket (never the service) when /usr/lib/hx/current/drive-client.json
+# is present and valid, and otherwise skips it with a warning (ipc.md section 24, decision 35).
+# Enabling it is harmless before a token exists: privd never connects without one, and the helper
+# is only started by a connection.
 
 [Unit]
 Description=hash-xcreen Drive helper socket

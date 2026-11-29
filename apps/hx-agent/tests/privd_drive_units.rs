@@ -237,15 +237,16 @@ fn a_stop_is_not_a_failure_and_the_environment_cannot_change_the_roots() {
 }
 
 #[test]
-fn the_units_are_installed_with_the_others_but_not_enabled() {
-    for name in ["hx-drive.socket", "hx-drive.service"] {
+fn the_socket_is_enabled_when_the_client_file_is_valid_and_the_service_never_is() {
+    // docs/ipc.md section 24, decision 35: the installer enables the socket (and only the socket)
+    // when drive-client.json is valid; socket activation starts the service.
+    for (name, want) in [
+        ("hx-drive.socket", Enable::NowIfDriveClient),
+        ("hx-drive.service", Enable::No),
+    ] {
         let row = units::find(name).unwrap_or_else(|| panic!("{name} is not in units::FILES"));
         assert_eq!(row.dest, Dest::Unit);
-        assert_eq!(
-            row.enable,
-            Enable::No,
-            "{name}: the Drive-connect flow enables it"
-        );
+        assert_eq!(row.enable, want, "{name}");
         assert_eq!(row.text, read(name), "the embedded text is the file");
     }
 }

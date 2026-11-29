@@ -36,6 +36,8 @@ pub struct Tamper {
     pub dir_mode: Option<u32>,
     pub drop_member: Option<&'static str>,
     pub rescue: bool,
+    /// The content of `drive-client.json` in the release (none: the release has no such file).
+    pub drive_client: Option<&'static [u8]>,
 }
 
 /// Writes a bootstrap directory under the machine's root and points the machine's keys at the
@@ -52,6 +54,9 @@ pub fn release(m: &mut Machine, tamper: &Tamper) -> PathBuf {
             b"#!/bin/true\n",
             0o755,
         ));
+    }
+    if let Some(content) = tamper.drive_client {
+        files.push(upd::TarEntry::file("drive-client.json", content, 0o644));
     }
     if let Some(d) = tamper.drop_member {
         files.retain(|e| e.path != d.as_bytes());

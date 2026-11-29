@@ -318,6 +318,16 @@ pub fn exact_files(keep: bool) -> Vec<String> {
         "/etc/hx/creds/pepper.cred.tmp",
         "/etc/hx/creds/identity.cred",
         "/etc/hx/creds/identity.cred.tmp",
+        // W5c-2: the backup key and privd's sealing key (made by the installer), and the Drive
+        // token privd writes with the previous one kept as `.old` until a job proves the new
+        // one (docs/ipc.md 2.2). /etc/hx is removed whole below; listing them keeps the exact
+        // set honest and the keep-mode set the same.
+        "/etc/hx/creds/backup-key.cred",
+        "/etc/hx/creds/backup-key.cred.tmp",
+        "/etc/hx/creds/privd-recipient.cred",
+        "/etc/hx/creds/privd-recipient.cred.tmp",
+        "/etc/hx/creds/drive-token.cred",
+        "/etc/hx/creds/drive-token.cred.old",
     ] {
         v.push(p.to_owned());
     }
@@ -589,12 +599,19 @@ pub fn run(
                         Tool::Systemctl,
                         &["disable", "--now", "hx-drive.socket", "hx-drive.service"],
                     ));
+                    // The sealing unit's socket, likewise on its own (a host installed before
+                    // W5c-2 has no such unit); its running instances are stopped with the rest.
+                    let _ = d.runner.run(&Call::new(
+                        Tool::Systemctl,
+                        &["disable", "--now", "hx-credseal.socket"],
+                    ));
                     let _ = d.runner.run(&Call::new(
                         Tool::Systemctl,
                         &[
                             "stop",
                             "hx-update-fetcher@*.service",
                             "hx-image-fetcher@*.service",
+                            "hx-credseal@*.service",
                             "hx-drive.socket",
                             "hx-drive.service",
                         ],
@@ -770,6 +787,21 @@ mod tests {
         assert!(all.iter().any(|f| f == paths::DRIVE_RESOLVERS_DROPIN));
         assert!(all.iter().any(|f| f == paths::RESCUE_BIN));
         assert!(all.iter().any(|f| f == paths::HOST_FIREWALL));
+        // The new units and credentials of W5c-2, in both modes.
+        for keep in [false, true] {
+            let set = exact_files(keep);
+            for f in [
+                "/usr/local/lib/systemd/system/hx-credseal.socket",
+                "/usr/local/lib/systemd/system/hx-credseal@.service",
+                "/usr/local/lib/systemd/system/hx-drive.socket",
+                "/etc/hx/creds/backup-key.cred",
+                "/etc/hx/creds/privd-recipient.cred",
+                "/etc/hx/creds/drive-token.cred",
+                "/etc/hx/creds/drive-token.cred.old",
+            ] {
+                assert!(set.iter().any(|x| x == f), "keep={keep}: {f}");
+            }
+        }
         for f in &all {
             assert!(
                 f.starts_with('/') && !f.contains("..") && !f.ends_with('/'),

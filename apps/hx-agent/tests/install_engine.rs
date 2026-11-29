@@ -86,6 +86,8 @@ fn the_files_the_install_writes_are_all_there() {
         "/etc/hx/privd.toml",
         "/etc/hx/creds/pepper.cred",
         "/etc/hx/creds/identity.cred",
+        "/etc/hx/creds/backup-key.cred",
+        "/etc/hx/creds/privd-recipient.cred",
         paths::PORT_DROPIN,
         "/usr/local/lib/sysusers.d/hx-gatewayd.conf",
         "/usr/local/lib/tmpfiles.d/hx.conf",
@@ -1360,16 +1362,30 @@ fn the_sealed_secrets_go_through_stdin_not_argv() {
         .iter()
         .filter(|c| c.tool == Tool::SystemdCreds && c.args[0] == "encrypt")
         .collect();
-    assert_eq!(enc.len(), 2, "pepper and identity");
+    assert_eq!(
+        enc.len(),
+        4,
+        "pepper, identity, backup-key and privd-recipient"
+    );
     for c in &enc {
-        assert_eq!(c.stdin.as_ref().unwrap().len(), 32);
+        // The backup key is the 43-character base64url text of 32 bytes; the others are 32 bytes.
+        let want = if c.args[1] == "--name=backup-key" {
+            43
+        } else {
+            32
+        };
+        assert_eq!(c.stdin.as_ref().unwrap().len(), want, "{}", c.args[1]);
         let hexed = hx_agent::cli::text::hex(c.stdin.as_ref().unwrap());
         assert!(c.args.iter().all(|a| !a.contains(&hexed)));
+        let text = String::from_utf8_lossy(c.stdin.as_ref().unwrap()).into_owned();
+        assert!(c.args.iter().all(|a| !a.contains(&text)));
         assert_eq!(c.args[2], "-");
         assert!(c.env.is_empty());
     }
     assert_eq!(enc[0].args[1], "--name=pepper");
     assert_eq!(enc[1].args[1], "--name=identity");
+    assert_eq!(enc[2].args[1], "--name=backup-key");
+    assert_eq!(enc[3].args[1], "--name=privd-recipient");
     assert!(!exists(&m, "/var/lib/hx/pepper.key"));
 }
 

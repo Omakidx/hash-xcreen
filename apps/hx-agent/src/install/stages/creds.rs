@@ -1,16 +1,27 @@
-//! Stage `credentials` (design C7): `pepper.cred` and `identity.cred`, sealed with
-//! `systemd-creds` (to the TPM where there is one, else to the host key).
+//! Stage `credentials` (design C7): `pepper.cred`, `identity.cred`, `backup-key.cred` and
+//! `privd-recipient.cred`, sealed with `systemd-creds` (to the TPM where there is one, else to the
+//! host key). The stage runs before `units`, which refuses to install the privd unit while any of
+//! the files that unit loads is missing (docs/ipc.md decision 37).
 //!
-//! * Both are 32 random bytes from `getrandom`, written to `systemd-creds encrypt --name=<n> - <tmp>`
-//!   **through the tool's standard input** (never an argument), then renamed to 0600. The
-//!   plaintext lives only in `Zeroizing` memory.
+//! * Each is made from random bytes of `getrandom`, written to
+//!   `systemd-creds encrypt --name=<n> - <tmp>` **through the tool's standard input** (never an
+//!   argument), then renamed to 0600. The plaintext lives only in `Zeroizing` memory. **An existing
+//!   credential is never regenerated** (a regenerated backup key would orphan every backup, a
+//!   regenerated recipient key every client that pinned it): it is only decrypted and checked, and
+//!   a credential that does not decrypt or is not what it should be fails the stage.
+//! * The pepper and the identity seed are 32 random bytes. The backup key is the base64url text
+//!   (no padding, 43 characters) of 32 random bytes, because rustic passwords must be UTF-8. The
+//!   recipient key is the 32-byte X25519 secret of `hx_crypto::sealed::RecipientSecretKey`.
 //! * The identity key's public half is derived when the seed is made and kept in the state as
-//!   `server_public_key`, so an SSH app can cross-check the key it pins while pairing.
+//!   `server_public_key`, so an SSH app can cross-check the key it pins while pairing. The
+//!   recipient key's public half and key id are kept the same way (`recipient_public_key`,
+//!   `recipient_key_id`) and go into the `--json` result (docs/ipc.md 5.2, decision 34).
 //! * **Migrating `pepper.key`** (an older install that kept the pepper in a plain file): the MAC of
 //!   a fixed test input is taken before and after the pepper is sealed and privd is restarted; only
 //!   when both are equal is the plain file wiped (zeros, fsync) and removed. If they differ the new
 //!   `.cred` is removed, the key stays, and the stage fails.
-//! * Done when both `.cred` files exist (0600), decrypt to 32 bytes, and no `pepper.key` is left.
+//! * Done when all four `.cred` files exist (0600) and decrypt to what they should be, and no
+//!   `pepper.key` is left.
 
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -72,6 +83,30 @@ fn unseal(ctx: &mut Ctx<'_>, name: &str) -> Result<Zeroizing<Vec<u8>>> {
     Ok(Zeroizing::new(out.stdout.to_vec()))
 }
 
+/// base64url without padding (RFC 4648 section 5) of `bytes`, in a zeroizing buffer.
+fn base64url(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = Zeroizing::new(Vec::with_capacity(bytes.len().div_ceil(3) * 4));
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        let chars = chunk.len() + 1;
+        for i in 0..chars {
+            out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]);
+        }
+    }
+    out
+}
+
+/// The backup key as the installer makes it: 43 base64url characters (32 bytes, no padding).
+fn is_backup_key_text(v: &[u8]) -> bool {
+    v.len() == 43
+        && v.iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+}
+
 fn is_private_file(p: &Path) -> bool {
     std::fs::symlink_metadata(p)
         .is_ok_and(|m| m.file_type().is_file() && m.permissions().mode() & 0o077 == 0)
@@ -96,22 +131,47 @@ pub fn wipe_file(p: &Path) -> std::io::Result<()> {
     std::fs::remove_file(p)
 }
 
-/// Done-check.
+/// The recipient key's public half, 64 hex, and its id, from the 32 secret bytes.
+fn recipient_public(raw: &[u8]) -> Result<(String, u32)> {
+    let sk = hx_crypto::sealed::RecipientSecretKey::from_bytes(raw)
+        .map_err(|_| InstallError::internal("the sealed privd-recipient key is not valid"))?;
+    let pk = sk.public_key();
+    Ok((crate::cli::text::hex(pk.as_bytes()), pk.key_id()))
+}
+
+/// Done-check: all four credentials are there (0600) and what they should be.
 pub fn check(ctx: &mut Ctx<'_>) -> Result<bool> {
     if ctx.paths.at(paths::PEPPER_KEY).exists() {
         return Ok(false);
     }
-    for n in ["pepper", "identity"] {
+    for n in CREDENTIALS {
         if !is_private_file(&ctx.paths.at(&cred_abs(n))) {
             return Ok(false);
         }
-        match unseal(ctx, n) {
-            Ok(v) if v.len() == LEN => {}
-            _ => return Ok(false),
+        let Ok(v) = unseal(ctx, n) else {
+            return Ok(false);
+        };
+        let good = match n {
+            "backup-key" => is_backup_key_text(&v),
+            _ => v.len() == LEN,
+        };
+        if !good {
+            return Ok(false);
+        }
+        if n == "privd-recipient" {
+            match recipient_public(&v) {
+                Ok((hex, id))
+                    if hex == ctx.state.recipient_public_key
+                        && id == ctx.state.recipient_key_id => {}
+                _ => return Ok(false),
+            }
         }
     }
     Ok(!ctx.state.server_public_key.is_empty())
 }
+
+/// The four credentials, in the order the stage makes them.
+pub const CREDENTIALS: [&str; 4] = ["pepper", "identity", "backup-key", "privd-recipient"];
 
 fn restart_privd_and_wait(ctx: &mut Ctx<'_>) -> Result<()> {
     ctx.run_ok(Call::new(Tool::Systemctl, &["restart", "hx-privd.service"]).timeout_secs(120))?;
@@ -155,7 +215,7 @@ fn migrate_pepper(ctx: &mut Ctx<'_>, key_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Seals the pepper and the identity key.
+/// Seals the pepper, the identity key, the backup key and privd's recipient key.
 pub fn run(ctx: &mut Ctx<'_>) -> Result<Outcome> {
     let key_path = ctx.paths.at(paths::PEPPER_KEY);
     let pepper_cred = ctx.paths.at(&cred_abs("pepper"));
@@ -203,12 +263,79 @@ pub fn run(ctx: &mut Ctx<'_>) -> Result<Outcome> {
     let key = hx_crypto::IdentityKey::from_seed(&arr)
         .map_err(|_| InstallError::internal("the sealed identity key is not valid"))?;
     ctx.state.server_public_key = crate::cli::text::hex(key.public().as_bytes());
+
+    // The backup key (docs/ipc.md 2): base64url text, never regenerated. An existing one is only
+    // checked; one that is not what it should be fails the stage and is left alone.
+    if ctx.paths.at(&cred_abs("backup-key")).exists() {
+        let v = unseal(ctx, "backup-key")?;
+        if !is_backup_key_text(&v) {
+            return Err(InstallError::internal(
+                "the sealed backup key is not 43 base64url characters; it is never regenerated, because backups made with it could not be read again",
+            ));
+        }
+    } else {
+        let raw = random32()?;
+        let text = base64url(&*raw);
+        seal(ctx, "backup-key", &text)?;
+    }
+
+    // privd's sealing key (decision 34): the X25519 secret, 32 bytes. Its public half is kept.
+    let recipient = if ctx.paths.at(&cred_abs("privd-recipient")).exists() {
+        let v = unseal(ctx, "privd-recipient")?;
+        if v.len() != LEN {
+            return Err(InstallError::internal(
+                "the sealed privd-recipient key is not 32 bytes; it is never regenerated, because clients pin its public half",
+            ));
+        }
+        v
+    } else {
+        let sk = hx_crypto::sealed::RecipientSecretKey::generate().map_err(|e| {
+            InstallError::internal(format!("cannot generate the recipient key: {e}"))
+        })?;
+        let bytes = sk.to_bytes();
+        seal(ctx, "privd-recipient", &bytes[..])?;
+        Zeroizing::new(bytes.to_vec())
+    };
+    let (pub_hex, key_id) = recipient_public(&recipient)?;
+    ctx.state.recipient_public_key = pub_hex;
+    ctx.state.recipient_key_id = key_id;
+    // Converge the mode of every credential, existing or new: 0600 (a credential is never
+    // regenerated, but a loosened mode is put back, and the done-check requires it).
+    for n in CREDENTIALS {
+        let p = ctx.paths.at(&cred_abs(n));
+        if p.exists() {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
     Ok(Outcome::Done)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64url_matches_the_rfc_vectors_and_the_backup_key_shape() {
+        // RFC 4648 section 10, in the URL-safe alphabet and without padding.
+        for (plain, want) in [
+            (&b""[..], ""),
+            (b"f", "Zg"),
+            (b"fo", "Zm8"),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg"),
+            (b"fooba", "Zm9vYmE"),
+            (b"foobar", "Zm9vYmFy"),
+            (&[0xfb, 0xff, 0xfe], "-__-"),
+        ] {
+            assert_eq!(&base64url(plain)[..], want.as_bytes());
+        }
+        let t = base64url(&[0xff; 32]);
+        assert!(is_backup_key_text(&t), "{}", String::from_utf8_lossy(&t));
+        assert_eq!(t.len(), 43);
+        assert!(!is_backup_key_text(b"short"));
+        assert!(!is_backup_key_text(&[b'+'; 43]));
+        assert!(!is_backup_key_text(&[b'a'; 44]));
+    }
 
     #[test]
     fn wiping_zeroes_then_removes() {

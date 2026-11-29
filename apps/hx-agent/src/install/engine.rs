@@ -124,6 +124,8 @@ fn finish(ctx: &mut Ctx<'_>, worked: usize) -> u8 {
         install_id: ctx.state.install_id.clone(),
         agent_version: ctx.state.agent_version.clone(),
         server_public_key: ctx.state.server_public_key.clone(),
+        recipient_public_key: ctx.state.recipient_public_key.clone(),
+        key_id: ctx.state.recipient_key_id,
         addresses: ctx.report.addresses.clone(),
         port: ctx.opts.port,
         desktop: ctx.report.desktop.clone().or_else(|| {

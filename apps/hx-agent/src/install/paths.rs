@@ -31,6 +31,8 @@ pub const CLI_LINK_TARGET: &str = "/usr/lib/hx/current/hx-agent";
 pub const ETC_HX: &str = "/etc/hx";
 /// Sealed credentials.
 pub const CREDS_DIR: &str = "/etc/hx/creds";
+/// The Drive helper's OAuth client, shipped by the release (docs/ipc.md section 29 a).
+pub const DRIVE_CLIENT: &str = "/usr/lib/hx/current/drive-client.json";
 /// gatewayd's configuration.
 pub const GATEWAYD_TOML: &str = "/etc/hx/gatewayd.toml";
 /// privd's policy file.

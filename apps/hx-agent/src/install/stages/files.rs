@@ -380,6 +380,53 @@ fn systemctl_ok(ctx: &mut Ctx<'_>, args: &[&str]) -> bool {
         .is_ok_and(|o| o.ok())
 }
 
+/// Whether the release's `drive-client.json` is usable: `Ok`, or why not. The reason names the
+/// rule, never the content (docs/ipc.md section 24, 29 a; the parser is `hx_ipc::drive_client`,
+/// the one the Drive helper itself uses).
+pub fn drive_client_status(ctx: &Ctx<'_>) -> std::result::Result<(), String> {
+    use std::io::Read;
+    let p = ctx.paths.at(paths::DRIVE_CLIENT);
+    let meta = std::fs::symlink_metadata(&p).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "this release has no drive-client.json".to_owned()
+        } else {
+            "drive-client.json cannot be read".to_owned()
+        }
+    })?;
+    if !meta.file_type().is_file() {
+        return Err("drive-client.json is not a regular file".to_owned());
+    }
+    let mut buf = Vec::new();
+    std::fs::File::open(&p)
+        .and_then(|f| {
+            f.take(hx_ipc::drive_client::MAX_FILE_BYTES as u64 + 1)
+                .read_to_end(&mut buf)
+        })
+        .map_err(|_| "drive-client.json cannot be read".to_owned())?;
+    hx_ipc::drive_client::parse(&buf)
+        .map(|_| ())
+        .map_err(|e| format!("drive-client.json is not valid ({e})"))
+}
+
+/// The credential files that the embedded `hx-privd.service` loads (its
+/// `LoadCredentialEncrypted=name:path` lines) and that do not exist. systemd does not start a unit
+/// whose credential cannot be loaded, so the units stage refuses to install the unit while any is
+/// missing (docs/ipc.md decision 37). Derived from the unit text, so it cannot drift from it.
+pub fn missing_privd_credentials(paths: &paths::Paths) -> Vec<String> {
+    let Some(unit) = units::find("hx-privd.service") else {
+        return Vec::new();
+    };
+    unit.text
+        .lines()
+        .filter_map(|l| l.strip_prefix("LoadCredentialEncrypted="))
+        .filter_map(|v| v.split_once(':'))
+        .filter(|(_, path)| {
+            !std::fs::symlink_metadata(paths.at(path)).is_ok_and(|m| m.file_type().is_file())
+        })
+        .map(|(name, _)| name.to_owned())
+        .collect()
+}
+
 /// Done-check of `units`: files, enablement, activity, privd answering, the socket's port.
 pub fn units_check(ctx: &mut Ctx<'_>) -> Result<bool> {
     for f in unit_rows() {
@@ -401,6 +448,16 @@ pub fn units_check(ctx: &mut Ctx<'_>) -> Result<bool> {
                     return Ok(false);
                 }
             }
+            Enable::NowIfDriveClient => {
+                // A valid client file means the socket must be on; without one there is nothing
+                // to check (it stays off, and the run warns).
+                if drive_client_status(ctx).is_ok()
+                    && (!systemctl_ok(ctx, &["is-enabled", "--quiet", f.name])
+                        || !systemctl_ok(ctx, &["is-active", "--quiet", f.name]))
+                {
+                    return Ok(false);
+                }
+            }
             Enable::No => {}
         }
     }
@@ -412,6 +469,17 @@ pub fn units_check(ctx: &mut Ctx<'_>) -> Result<bool> {
 
 /// Writes the units, reloads systemd, enables and starts them, and waits for privd.
 pub fn units_run(ctx: &mut Ctx<'_>) -> Result<Outcome> {
+    // Before anything is written: the privd unit loads three credentials, and systemd would not
+    // start it without them (decision 37). The credentials stage runs first and makes them all.
+    let missing = missing_privd_credentials(&ctx.paths);
+    if !missing.is_empty() {
+        return Err(InstallError::internal(format!(
+            "refusing to install hx-privd.service: the sealed credential(s) {} are missing from {} \
+             (the credentials stage makes them and runs before this one)",
+            missing.join(", "),
+            paths::CREDS_DIR
+        )));
+    }
     ensure_dir(&ctx.paths.at(paths::UNIT_DIR), 0o755)?;
     for f in unit_rows() {
         put(ctx, &system_path(f), f.text.as_bytes(), 0o644)?;
@@ -427,6 +495,20 @@ pub fn units_run(ctx: &mut Ctx<'_>) -> Result<Outcome> {
             Enable::Enable => {
                 ctx.run_ok(Call::new(Tool::Systemctl, &["enable", f.name]))?;
             }
+            Enable::NowIfDriveClient => match drive_client_status(ctx) {
+                Ok(()) => {
+                    ctx.run_ok(
+                        Call::new(Tool::Systemctl, &["enable", "--now", f.name]).timeout_secs(120),
+                    )?;
+                }
+                Err(why) => ctx.warn(
+                    "units",
+                    &format!(
+                        "{} was installed but not enabled: {why}. Google Drive backups need a release with a valid drive-client.json; run the installer again after updating",
+                        f.name
+                    ),
+                ),
+            },
             Enable::No => {}
         }
     }
@@ -551,6 +633,50 @@ mod tests {
             resolvers_dropin(&["10.0.0.2".parse().unwrap(), "fd00::53".parse().unwrap()]).unwrap();
         assert!(t.contains("IPAddressAllow=10.0.0.2/32\n"));
         assert!(t.contains("IPAddressAllow=fd00::53/128\n"));
+    }
+
+    #[test]
+    fn the_privd_unit_loads_exactly_the_credentials_the_credentials_stage_makes() {
+        // docs/ipc.md decision 37: both lines are always there, in this unit, and every file they
+        // name is one that stage `credentials` creates (so the units stage can rely on it).
+        let unit = units::find("hx-privd.service").unwrap();
+        let loads: Vec<(&str, &str)> = unit
+            .text
+            .lines()
+            .filter_map(|l| l.strip_prefix("LoadCredentialEncrypted="))
+            .filter_map(|v| v.split_once(':'))
+            .collect();
+        let names: Vec<&str> = loads.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, ["pepper", "backup-key", "privd-recipient"]);
+        for (name, path) in loads {
+            assert_eq!(path, format!("{}/{name}.cred", paths::CREDS_DIR));
+            assert!(super::super::creds::CREDENTIALS.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_missing_credential_file_is_named_and_a_complete_set_is_not() {
+        let d = tempfile::tempdir().unwrap();
+        let p = paths::Paths::under(d.path());
+        assert_eq!(
+            missing_privd_credentials(&p),
+            ["pepper", "backup-key", "privd-recipient"]
+        );
+        std::fs::create_dir_all(p.at(paths::CREDS_DIR)).unwrap();
+        for n in ["pepper", "backup-key", "privd-recipient"] {
+            std::fs::write(p.at(&format!("{}/{n}.cred", paths::CREDS_DIR)), b"x").unwrap();
+        }
+        assert!(missing_privd_credentials(&p).is_empty());
+        // Each one alone is enough to refuse; a directory or a link in its place is not a file.
+        for gone in ["pepper", "backup-key", "privd-recipient"] {
+            let f = p.at(&format!("{}/{gone}.cred", paths::CREDS_DIR));
+            std::fs::remove_file(&f).unwrap();
+            assert_eq!(missing_privd_credentials(&p), [gone]);
+            std::fs::create_dir(&f).unwrap();
+            assert_eq!(missing_privd_credentials(&p), [gone], "a directory");
+            std::fs::remove_dir(&f).unwrap();
+            std::fs::write(&f, b"x").unwrap();
+        }
     }
 
     #[test]
