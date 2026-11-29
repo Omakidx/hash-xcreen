@@ -167,6 +167,18 @@ pub struct InstallState {
     /// The agent's Ed25519 public key (64 hex), derived when the seed was generated.
     #[serde(default)]
     pub server_public_key: String,
+    /// privd's X25519 sealing key (64 hex), derived from `privd-recipient.cred` (docs/ipc.md 5.2).
+    /// Public: the SSH app pins it.
+    #[serde(default)]
+    pub recipient_public_key: String,
+    /// The 4-byte id of that key (docs/ipc.md decision 33).
+    #[serde(default)]
+    pub recipient_key_id: u32,
+    /// A credential was sealed (or the privd unit changed) and a running privd has not been
+    /// restarted since: privd reads its credentials only at start. The units stage restarts it
+    /// and clears the flag; its done-check is false while this is set.
+    #[serde(default)]
+    pub privd_restart_needed: bool,
     /// Results by stage id.
     pub stages: BTreeMap<String, StageRecord>,
     /// What was created.
@@ -193,6 +205,9 @@ impl InstallState {
             mode: mode.to_owned(),
             options,
             server_public_key: String::new(),
+            recipient_public_key: String::new(),
+            recipient_key_id: 0,
+            privd_restart_needed: false,
             stages: BTreeMap::new(),
             created: Created::default(),
             desktop: None,

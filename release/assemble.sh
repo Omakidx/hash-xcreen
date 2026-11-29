@@ -2,7 +2,7 @@
 # Assembles the release tarball hx-<V>-x86_64.tar.gz (design C6, ipc.md 6.12 rule 4).
 #
 #   release/assemble.sh --version V --bin-dir DIR --session-dir DIR --out DIR \
-#       --source-date-epoch N [--allow-partial-session]
+#       --source-date-epoch N (--drive-client FILE | --no-drive-client) [--allow-partial-session]
 #
 # --bin-dir holds the agent binaries (static musl in a real release):
 #   hx-privd hx-gatewayd hx-agent hx-update-fetcher hx-backup-worker   required
@@ -10,17 +10,23 @@
 # --session-dir holds <distro>/hx-session.deb for ubuntu-24.04 ubuntu-26.04 debian-12 debian-13;
 # all four are required unless --allow-partial-session (local tests only).
 #
+# --drive-client FILE is the OAuth client of the Drive helper (docs/ipc.md section 29 a, decision 44):
+# one line of JSON, checked by release/drive-client.sh, shipped as `drive-client.json` (0644). A real
+# release REQUIRES it; --no-drive-client (local tests only, like --allow-partial-session) leaves it out
+# and warns: the Drive helper then exits 75 and the installer does not enable hx-drive.socket.
+#
 # The archive is deterministic for a given input and gzip version: ustar ONLY (privd's `extract`
 # refuses pax and GNU long-name headers), owner 0:0, a fixed mtime, sorted names, regular files
 # only (no directory or link entries), `gzip -n`. Members are named without a leading "./":
 #   hx-privd hx-gatewayd hx-agent hx-update-fetcher hx-backup-worker [hx-privd-rescue]
-#   VERSION  session/<distro>/hx-session.deb
+#   VERSION  [drive-client.json]  session/<distro>/hx-session.deb
 set -eu
 export LC_ALL=C
 
 die() { echo "assemble.sh: $*" >&2; exit 2; }
 
-version='' bin='' sess='' out='' sde='' partial=0
+version='' bin='' sess='' out='' sde='' partial=0 dclient='' nodclient=0
+here=$(cd "$(dirname "$0")" && pwd)
 while [ $# -gt 0 ]; do
     case $1 in
     --version) version=${2:?}; shift 2 ;;
@@ -29,6 +35,8 @@ while [ $# -gt 0 ]; do
     --out) out=${2:?}; shift 2 ;;
     --source-date-epoch) sde=${2:?}; shift 2 ;;
     --allow-partial-session) partial=1; shift ;;
+    --drive-client) dclient=${2:?}; shift 2 ;;
+    --no-drive-client) nodclient=1; shift ;;
     *) die "unknown option $1" ;;
     esac
 done
@@ -38,6 +46,12 @@ printf '%s\n' "$version" | grep -Eq '^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(-(alpha
 [ -d "$sess" ] || die "--session-dir is not a directory"
 [ -n "$out" ] || die "--out is required"
 printf '%s\n' "$sde" | grep -Eq '^[0-9]{1,12}$' || die "--source-date-epoch must be a Unix time"
+if [ -n "$dclient" ] && [ "$nodclient" -eq 1 ]; then die "--drive-client and --no-drive-client exclude each other"; fi
+if [ -n "$dclient" ]; then
+    sh "$here/drive-client.sh" check "$dclient" || die "--drive-client is not a valid drive-client.json"
+elif [ "$nodclient" -eq 0 ]; then
+    die "--drive-client FILE is required (a real release ships the OAuth client of the Drive helper); --no-drive-client is for local tests"
+fi
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -56,6 +70,12 @@ else
 fi
 printf '%s\n' "$version" >"$stage/VERSION"
 chmod 0644 "$stage/VERSION"
+if [ -n "$dclient" ]; then
+    cp "$dclient" "$stage/drive-client.json"
+    chmod 0644 "$stage/drive-client.json"
+else
+    echo "assemble.sh: warning: no drive-client.json in this release (the Drive helper will exit 75)" >&2
+fi
 
 for d in ubuntu-24.04 ubuntu-26.04 debian-12 debian-13; do
     deb="$sess/$d/hx-session.deb"

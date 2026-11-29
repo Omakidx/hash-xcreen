@@ -38,6 +38,7 @@ pub mod peergroups;
 pub mod pepper;
 pub mod probe;
 pub mod progress;
+pub mod recipient;
 pub mod rescue;
 pub mod runner;
 pub mod server;

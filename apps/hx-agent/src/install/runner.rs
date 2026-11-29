@@ -115,7 +115,8 @@ impl Tool {
 }
 
 /// One invocation: a tool, its argv, an optional secret standard input, a timeout.
-#[derive(Debug)]
+///
+/// `Debug` prints the length of the standard input, never its bytes.
 pub struct Call {
     /// The program.
     pub tool: Tool,
@@ -129,6 +130,22 @@ pub struct Call {
     pub timeout: Duration,
     /// Keep at most this many bytes of each output stream.
     pub cap: usize,
+}
+
+impl std::fmt::Debug for Call {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Call")
+            .field("tool", &self.tool)
+            .field("args", &self.args)
+            .field(
+                "stdin",
+                &self.stdin.as_ref().map(|s| format!("<{} bytes>", s.len())),
+            )
+            .field("env", &self.env)
+            .field("timeout", &self.timeout)
+            .field("cap", &self.cap)
+            .finish()
+    }
 }
 
 /// The variables apt needs to stay non-interactive.
@@ -193,7 +210,8 @@ impl Call {
 }
 
 /// What a tool produced. Both streams are wiped on drop (`systemd-creds decrypt` prints a secret).
-#[derive(Debug)]
+///
+/// `Debug` prints the lengths of the streams, never their bytes.
 pub struct Output {
     /// The exit status; -1 when the process was killed by a signal.
     pub status: i32,
@@ -201,6 +219,16 @@ pub struct Output {
     pub stdout: Zeroizing<Vec<u8>>,
     /// Standard error (capped).
     pub stderr: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for Output {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Output")
+            .field("status", &self.status)
+            .field("stdout", &format_args!("<{} bytes>", self.stdout.len()))
+            .field("stderr", &format_args!("<{} bytes>", self.stderr.len()))
+            .finish()
+    }
 }
 
 impl Output {
@@ -358,6 +386,28 @@ impl Runner for DenyRunner {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn debug_of_a_call_and_an_output_never_prints_the_bytes() {
+        let secret = b"SECRET-CANARY-0123456789".to_vec();
+        let c = super::Call::new(super::Tool::SystemdCreds, &["encrypt"])
+            .with_stdin(zeroize::Zeroizing::new(secret.clone()));
+        let o = super::Output {
+            status: 0,
+            stdout: zeroize::Zeroizing::new(secret.clone()),
+            stderr: zeroize::Zeroizing::new(secret.clone()),
+        };
+        for text in [
+            format!("{c:?}"),
+            format!("{c:#?}"),
+            format!("{o:?}"),
+            format!("{o:#?}"),
+        ] {
+            assert!(!text.contains("SECRET-CANARY"), "{text}");
+            assert!(!text.contains("83, 69, 67"), "no byte list: {text}");
+            assert!(text.contains("24 bytes"), "{text}");
+        }
+    }
+
     use super::*;
 
     #[test]

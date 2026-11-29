@@ -1,7 +1,7 @@
 #!/bin/sh
 # The release gate (design D7), runnable locally and from the `gate` job of release.yml.
 #
-#   release/gate.sh [--tag vX.Y.Z] [--dry-run] [--workflow FILE]
+#   release/gate.sh [--tag vX.Y.Z] [--dry-run] [--workflow FILE] [--drive-client FILE]
 #
 # --dry-run (the workflow_dispatch rehearsal, which signs with a per-run TEST key and publishes
 # nothing) skips checks 2, 3 and 7, the provisioned-key checks.
@@ -31,17 +31,24 @@
 #   4. the compile-time gate exists: feature `release-build` in apps/hx-agent/Cargo.toml and its
 #      const assertion in privd/update/keys.rs (the build itself, with --features release-build,
 #      is the real enforcement and fails on an unprovisioned key).
+#   9. the Drive helper's OAuth client (docs/ipc.md section 29 a, decision 44): a real release must
+#      have a valid drive-client.json. --drive-client FILE checks that file; without it the client is
+#      made from the environment variables HX_DRIVE_CLIENT_ID and HX_DRIVE_CLIENT_SECRET (the
+#      repository variables the workflow passes through `env`), checked by release/drive-client.sh
+#      and never printed. Skipped in a dry run (a test release carries a fake file). The workflow
+#      is also checked: no `set -x`, and the variables only on `env:` lines, never in shell text.
 # `cargo deny` and `cargo audit` are separate jobs of the same workflow.
 set -u
 export LC_ALL=C
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
-tag='' dry=0 wf=''
+tag='' dry=0 wf='' dclient=''
 while [ $# -gt 0 ]; do
     case $1 in
     --tag) tag=${2:?}; shift 2 ;;
     --dry-run) dry=1; shift ;;
     --workflow) wf=${2:?}; shift 2 ;;
+    --drive-client) dclient=${2:?}; shift 2 ;;
     *) echo "gate.sh: unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -137,6 +144,19 @@ else
         done
         if [ -n "$iidc" ] && [ "$iidc" = "$iidn" ]; then bad "image-keys/current.pub and next.pub are the same key"; fi
     fi
+
+    # ---- 9. the Drive helper's OAuth client is provisioned and valid ----
+    if [ -n "$dclient" ]; then
+        if sh "$here/drive-client.sh" check --real "$dclient" 2>"$tmp/dc.err"; then
+            good "the drive-client.json given is valid"
+        else
+            bad "the drive-client.json given is not valid: $(sed 's/^drive-client.sh: //' "$tmp/dc.err")"
+        fi
+    elif sh "$here/drive-client.sh" write "$tmp/drive-client.json" 2>"$tmp/dc.err"; then
+        good "HX_DRIVE_CLIENT_ID and HX_DRIVE_CLIENT_SECRET are provisioned and valid"
+    else
+        bad "the Drive OAuth client is not provisioned (a release without it would ship a Drive helper that cannot start): $(sed 's/^drive-client.sh: //' "$tmp/dc.err")"
+    fi
 fi
 
 # ---- 4. the compile-time gate exists ----
@@ -163,6 +183,76 @@ if [ -f "$wf" ]; then
 else
     bad ".github/workflows/release.yml is missing"
 fi
+
+# ---- 9b. every workflow handles the OAuth client through env only, and never traces the shell ----
+# Over $wf and EVERY file of .github/workflows (whole-line comments ignored):
+#   * no shell tracing: `set`, `sh`, `bash` or `dash` followed by any run of option groups that
+#     contains an option cluster with x (`-x`, `-xe`, `-euxo`, `-eu -x`, `-o pipefail -o xtrace`)
+#     or `-o xtrace`, or a `shell:` line with -x. The `-s sh` / `--shell=sh` argument of shellcheck
+#     is removed before matching, so that `shellcheck -s sh -x` passes and `set -x; shellcheck a`
+#     does not;
+#   * `vars` is matched case-insensitively; `vars[...]` and `toJSON(vars` (which would put every
+#     variable into text) are refused anywhere, and so is an `env.HX_DRIVE_CLIENT_*` expression;
+#   * `vars.HX_DRIVE_CLIENT_*` is accepted only as an entry of the `env:` block of a STEP, found by
+#     tracking the real structure (`steps:`, then a `- ` list item, then its `env:` key, then
+#     entries one level deeper): never at job or workflow level, whatever the indentation, and never
+#     in shell text.
+dcfiles=''
+[ -f "$wf" ] && dcfiles=$wf
+for f in "$root"/.github/workflows/*.yml "$root"/.github/workflows/*.yaml; do
+    [ -f "$f" ] || continue
+    [ "$f" = "$wf" ] && continue
+    dcfiles="$dcfiles $f"
+done
+# The word may follow a space, ; & | ( a quote, / (/bin/bash) or = and is followed by the same set or
+# the end of the line; blanks are spaces or tabs. The word `xtrace` is refused anywhere (SHELLOPTS,
+# `set -eo xtrace`, an env entry), whatever the case.
+trace_re="(^|[[:space:];&|('\"/=])(set|sh|bash|dash)(([[:space:]]+[-+][a-zA-Z]+)|([[:space:]]+-o[[:space:]]+[a-z]+))*[[:space:]]+(-[a-zA-Z]*x[a-zA-Z]*|-o[[:space:]]+xtrace)([[:space:];&|)'\"]|\$)|shell:.*[[:space:]]-[a-zA-Z]*x"
+for f in $dcfiles; do
+    n=$(basename "$f")
+    code=$(grep -v '^[[:space:]]*#' "$f" | sed -E 's/(^|[[:space:]])(-s|--shell)[ =]+(sh|bash|dash)([[:space:]]|$)/\1\4/g' || true)
+    if printf '%s\n' "$code" | grep -Eq "$trace_re" || printf '%s\n' "$code" | grep -Eiq 'xtrace'; then
+        bad "$n turns on shell tracing (-x or xtrace): the OAuth client could be echoed"
+    else
+        good "$n has no shell tracing"
+    fi
+    if printf '%s\n' "$code" | grep -Eiq 'vars[[:space:]]*\[|tojson[[:space:]]*\([[:space:]]*vars|\$\{\{[^}]*env\.hx_drive_client|\$\{\{[^}]*env[[:space:]]*\[|\$\{\{[^}]*tojson[[:space:]]*\([[:space:]]*env'; then
+        bad "$n reads the repository variables as a whole (vars[...] or toJSON(vars)) or an env.HX_DRIVE_CLIENT_* expression: the OAuth client could be put into text"
+    else
+        good "$n does not dump the repository variables"
+    fi
+    stray=$(grep -v '^[[:space:]]*#' "$f" | awk '
+        /^[[:space:]]*$/ { next }
+        {
+            line = $0; match(line, /^ */); ind = RLENGTH
+            isitem = (line ~ /^ *- /)
+            # leaving the steps block: a key at or above the indentation of `steps:` (a list at the
+            # same indentation as the key still belongs to it)
+            if (insteps && (ind < stepsind || (ind == stepsind && !isitem))) { insteps = 0; itemind = -1; envind = -1 }
+            if (line ~ /^ *(- +)?steps: *$/) { insteps = 1; stepsind = ind; if (line ~ /^ *- /) stepsind = ind + 2; itemind = -1; envind = -1; next }
+            if (insteps && isitem && (itemind < 0 || ind <= itemind)) {
+                if (itemind < 0) itemind = ind
+                if (ind == itemind) {
+                    envind = -1
+                    # `- env:` as the first key of the step
+                    if (line ~ /^ *- +env: *$/) envind = itemind + 2
+                }
+            }
+            if (envind >= 0 && ind <= envind && !(line ~ /^ *(- +)?env: *$/)) envind = -1
+            if (insteps && itemind >= 0 && ind == itemind + 2 && line ~ /^ *env: *$/) envind = ind
+            if (tolower(line) ~ /vars\.hx_drive_client/) {
+                ok = (insteps && envind >= 0 && ind == envind + 2 && tolower(line) ~ /^ *hx_drive_client_(id|secret): *\$\{\{ *vars\.hx_drive_client_(id|secret) *\}\} *$/)
+                if (!ok) print line
+            }
+        }
+        BEGIN { insteps = 0; itemind = -1; envind = -1; stepsind = 0 }
+    ')
+    if [ -n "$stray" ]; then
+        bad "$n uses vars.HX_DRIVE_CLIENT_* outside the env: block of a step (never at job or workflow level, never in shell text, whatever the case or indentation)"
+    else
+        good "$n passes vars.HX_DRIVE_CLIENT_* through step env only"
+    fi
+done
 
 # ---- 6. supply chain: SHA-pinned actions in EVERY workflow, no cache in release.yml ----
 # Every `uses:` of every file in .github/workflows (comments ignored) must end in @<40 hex> (a

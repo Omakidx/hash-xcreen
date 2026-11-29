@@ -1,0 +1,67 @@
+# hx-credseal@.service: one connection to hx-credseal.socket (docs/ipc.md section 2.2, decision 30).
+#
+# It does one thing: `systemd-creds encrypt --name=drive-token - -`, plaintext on stdin (the socket),
+# ciphertext on stdout (the same socket). Nothing in a request can change the argv, the name, the key
+# mode or the output: the unit takes no instance data from the connection (%i is only the
+# connection's number). `--name=drive-token` binds the result to the name hx-drive.service loads it
+# under. `--with-key` stays at its default (the TPM and the host key where there is a TPM, the host
+# key otherwise).
+#
+# StandardError=journal: a systemd-creds warning must never land in the ciphertext stream.
+#
+# It runs as root and keeps CAP_DAC_OVERRIDE and nothing else, to open /dev/tpmrm0 (normally
+# tss:tss 0660) without SupplementaryGroups=tss, which would fail to start where no tss group
+# exists. The decision that rejected CAP_DAC_OVERRIDE and the tss group applies to hx-privd, the
+# long-lived daemon with a large attack surface, not to this fixed-command unit with no network.
+# DeviceAllow names the resource-manager node only, and a missing node does not stop the unit.
+# The sealed plaintext is in this process's memory for milliseconds: it is not mlocked (it is not
+# privd's child), but LimitCORE=0, no network and a 64 MiB cap bound that (ipc.md section 36,
+# accepted risks). tests/privd_units.rs asserts the hardening below.
+
+[Unit]
+Description=hash-xcreen credential sealing (connection %i)
+Documentation=https://github.com/Omakidx/hash-xcreen/blob/main/docs/ipc.md
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/systemd-creds encrypt --name=drive-token - -
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+User=root
+Group=root
+UMask=0077
+RuntimeMaxSec=20
+CollectMode=inactive-or-failed
+
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+DevicePolicy=closed
+DeviceAllow=/dev/tpmrm0 rw
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+KeyringMode=private
+PrivateIPC=yes
+# The `-` prefixes matter: a missing path would otherwise fail the unit (226/NAMESPACE). /home is
+# covered by ProtectHome=yes.
+InaccessiblePaths=-/etc/hx -/var/lib/hx -/var/lib/hx-gatewayd
+LimitCORE=0
+MemoryMax=64M

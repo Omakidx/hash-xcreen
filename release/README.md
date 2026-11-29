@@ -5,13 +5,15 @@ Scripts behind `.github/workflows/release.yml` (design D7 of the 1E installer). 
 | Script | Purpose |
 |---|---|
 | `gate.sh [--tag vX] [--dry-run] [--workflow FILE]` | The release gate: tag equals the workspace version, both release keys provisioned and embedded in `installer/install.sh`, **both image keys (`apps/hx-agent/image-keys/{current,next}.pub`) provisioned, valid, different from each other and from the release keys** (skipped only while that directory does not exist), no test-hook feature in the workflow, every action pinned to a commit SHA and every `container:`/`image:` pinned by `@sha256:` digest, no build cache, job isolation (check 8). The offline checks also run in `ci.yml` (`sh release/gate.sh --dry-run` and the three `release/tests/gate-*.sh`). |
-| `assemble.sh` | Deterministic ustar release tarball. |
+| `assemble.sh` | Deterministic ustar release tarball. Needs `--drive-client FILE` (the Drive helper's OAuth client, shipped as `drive-client.json`) unless `--no-drive-client` (local tests). |
+| `drive-client.sh` | `write OUT` makes `drive-client.json` from the environment variables `HX_DRIVE_CLIENT_ID` and `HX_DRIVE_CLIENT_SECRET` (never argv, never printed; 1 to 256 printable ASCII bytes, no quote or backslash); `check [--real] FILE` validates one (no NUL byte; `--real` adds the rules of a real release). A real release (`write`, `check --real`, gate check 9) refuses the fake values of test releases (`.apps.invalid`, a secret starting with `FAKE-TEST-SECRET`) and requires a Google-shaped `client_id` (`<digits>-<letters and digits>.apps.googleusercontent.com`). Gate check 9b scans every workflow for shell tracing, `vars[...]`/`toJSON(vars)`, and `vars.HX_DRIVE_CLIENT_*` anywhere but a step's `env:` block. The release workflow passes the repository variables of those names through `env`; **the maintainer sets them** (no real value is in the repository), and `gate.sh` (check 9) blocks a real release without them. |
 | `manifest.sh` | Canonical one-line manifest. |
-| `make-test-release.sh` | A TEST-keyed release directory for local and CI tests (never a real release). |
+| `make-test-release.sh` | A TEST-keyed release directory for local and CI tests (never a real release). Carries a FAKE `drive-client.json` unless `--no-drive-client` or `--drive-client FILE`. |
 | `openssl-minisign.sh` | minisign-compatible test keys and signatures with openssl only (test use). |
 | `verify-with-installer.sh` | Verifies a signature with a shipped `install.sh`'s own function. |
 | `tests/gate-pinning.sh` | Test of the SHA-pinning check of `gate.sh` over every workflow file (`sh release/tests/gate-pinning.sh`). |
 | `tests/gate-isolation.sh` | Test of check 6b (container/image digests) and check 8 (job isolation) of `gate.sh` (`sh release/tests/gate-isolation.sh`). |
+| `tests/drive-client.sh` | Test of `drive-client.sh`, the `--drive-client` option of `assemble.sh` and `make-test-release.sh`, and checks 9 and 9b of `gate.sh` (`sh release/tests/drive-client.sh`). |
 | `tests/gate-image-keys.sh` | Test of the image-key check of `gate.sh` on a synthetic tree with per-run test keys (`sh release/tests/gate-image-keys.sh`). |
 
 ## Supply-chain rules (enforced by `gate.sh`)

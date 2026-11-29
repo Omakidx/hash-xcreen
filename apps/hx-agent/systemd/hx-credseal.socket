@@ -1,0 +1,30 @@
+# hx-credseal.socket: the sealing unit's socket (docs/ipc.md section 2.2, decision 30).
+#
+# hx-privd has no CAP_DAC_OVERRIDE and /dev/tpmrm0 is normally tss:tss 0660, so privd cannot run
+# `systemd-creds encrypt` with the TPM itself. It connects here instead: each connection starts one
+# instance of hx-credseal@.service, which seals what it reads on stdin with the one fixed command of
+# that unit and writes the ciphertext back. Only root may connect (mode 0600 under root), and the
+# only root process that does is hx-privd (gatewayd cannot).
+#
+# Always enabled by the installer (not conditional on drive-client.json, unlike hx-drive.socket);
+# the unit and privd's sealing code are inert until a Drive token is set.
+#
+# /run/hx comes from systemd-tmpfiles (tmpfiles.d/hx.conf), so the socket orders itself after it.
+# tests/privd_units.rs asserts the settings below.
+
+[Unit]
+Description=hash-xcreen credential sealing socket
+Documentation=https://github.com/Omakidx/hash-xcreen/blob/main/docs/ipc.md
+Requires=systemd-tmpfiles-setup.service
+After=systemd-tmpfiles-setup.service
+
+[Socket]
+ListenStream=/run/hx/credseal.sock
+SocketUser=root
+SocketMode=0600
+Accept=yes
+MaxConnections=2
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

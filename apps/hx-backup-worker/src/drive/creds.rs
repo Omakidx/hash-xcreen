@@ -17,11 +17,11 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 /// Where the release ships the client file (ipc.md §29 a).
-pub const CLIENT_FILE: &str = "/usr/lib/hx/current/drive-client.json";
+pub const CLIENT_FILE: &str = hx_ipc::drive_client::CLIENT_FILE;
 /// The credential's name under `$CREDENTIALS_DIRECTORY` (`LoadCredentialEncrypted=drive-token:...`).
 pub const TOKEN_CREDENTIAL: &str = "drive-token";
 /// Largest client file.
-pub const MAX_CLIENT_FILE_BYTES: usize = 4096;
+pub const MAX_CLIENT_FILE_BYTES: usize = hx_ipc::drive_client::MAX_FILE_BYTES;
 /// Largest token credential.
 pub const MAX_TOKEN_FILE_BYTES: usize = 2048;
 
@@ -57,12 +57,10 @@ fn read_capped(path: &Path, cap: usize) -> Result<Zeroizing<Vec<u8>>, CredsError
     Ok(buf)
 }
 
-/// The fixed OAuth client of every install.
+/// The fixed OAuth client of every install. The format and its parser are
+/// [`hx_ipc::drive_client`], shared with the installer.
 #[derive(Clone)]
-pub struct ClientConfig {
-    client_id: String,
-    client_secret: Zeroizing<String>,
-}
+pub struct ClientConfig(hx_ipc::drive_client::DriveClient);
 
 impl fmt::Debug for ClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -70,40 +68,18 @@ impl fmt::Debug for ClientConfig {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawClient {
-    client_id: String,
-    client_secret: String,
-}
-
-fn printable_ascii(s: &str) -> bool {
-    (1..=256).contains(&s.len()) && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
-}
-
 impl ClientConfig {
     /// Parses the client file's content.
     ///
     /// # Errors
-    /// [`CredsError::Invalid`] unless it is exactly `{"client_id", "client_secret"}`, each 1 to 256
-    /// bytes of printable ASCII.
+    /// [`CredsError::TooLarge`] or [`CredsError::Invalid`] unless it is exactly
+    /// `{"client_id", "client_secret"}`, each 1 to 256 bytes of printable ASCII without a quote or
+    /// a backslash.
     pub fn parse(bytes: &[u8]) -> Result<Self, CredsError> {
-        let raw: RawClient = serde_json::from_slice(bytes)
-            .map_err(|_| CredsError::Invalid("not the documented JSON object"))?;
-        let secret = Zeroizing::new(raw.client_secret);
-        if !printable_ascii(&raw.client_id) {
-            return Err(CredsError::Invalid(
-                "client_id: 1 to 256 printable ASCII bytes",
-            ));
-        }
-        if !printable_ascii(&secret) {
-            return Err(CredsError::Invalid(
-                "client_secret: 1 to 256 printable ASCII bytes",
-            ));
-        }
-        Ok(Self {
-            client_id: raw.client_id,
-            client_secret: secret,
+        use hx_ipc::drive_client::{ClientFileError, parse};
+        parse(bytes).map(Self).map_err(|e| match e {
+            ClientFileError::TooLarge => CredsError::TooLarge,
+            ClientFileError::Invalid(why) => CredsError::Invalid(why),
         })
     }
 
@@ -116,11 +92,11 @@ impl ClientConfig {
     }
 
     pub(crate) fn id(&self) -> &str {
-        &self.client_id
+        self.0.client_id()
     }
 
     pub(crate) fn secret(&self) -> &str {
-        &self.client_secret
+        self.0.client_secret()
     }
 }
 

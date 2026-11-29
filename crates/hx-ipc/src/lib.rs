@@ -10,7 +10,9 @@
 //! 2. [`recv`]: reading with `recvmsg` so that a control message or `MSG_CTRUNC` (a descriptor
 //!    sent with `SCM_RIGHTS`, for example) is refused, never installed. Always read sockets
 //!    through [`recv::NoCmsgReader`] or [`recv::recv_no_cmsg`].
-//! 3. Messages and rules per socket: [`privd`] and [`admin`] (feature `privd`), [`link`]
+//! 3. [`drive_client`]: the parser of `drive-client.json`, shared by the Drive helper and the
+//!    installer (no feature, no dependency beyond `zeroize`).
+//! 4. Messages and rules per socket: [`privd`] and [`admin`] (feature `privd`), [`link`]
 //!    (feature `link`), `repo` (feature `repo`).
 //!
 //! # Features
@@ -85,6 +87,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod drive_client;
 pub mod error;
 pub mod frame;
 #[cfg(any(feature = "privd", feature = "link", feature = "repo"))]

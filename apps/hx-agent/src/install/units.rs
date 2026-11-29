@@ -24,6 +24,9 @@ pub enum Enable {
     Now,
     /// `systemctl enable` only (it starts later, or conditionally).
     Enable,
+    /// `systemctl enable --now` only when `drive-client.json` is present and valid; otherwise
+    /// skipped, with a warning (docs/ipc.md section 24, decision 35).
+    NowIfDriveClient,
     /// Neither (a template, or enabled by another stage).
     No,
 }
@@ -106,12 +109,31 @@ pub const FILES: &[EmbeddedFile] = &[
         Dest::Unit,
         Enable::No
     ),
-    // The Drive helper (docs/ipc.md section 24): installed, not enabled. The Drive-connect flow
-    // (W5) enables the socket once a token exists.
-    file!("hx-drive.socket", "hx-drive.socket", Dest::Unit, Enable::No),
+    // The Drive helper (docs/ipc.md section 24): the socket is enabled when drive-client.json is
+    // valid (decision 35); the service never is (the socket starts it).
+    file!(
+        "hx-drive.socket",
+        "hx-drive.socket",
+        Dest::Unit,
+        Enable::NowIfDriveClient
+    ),
     file!(
         "hx-drive.service",
         "hx-drive.service",
+        Dest::Unit,
+        Enable::No
+    ),
+    // The sealing unit (section 2.2, decision 30): the socket is always enabled; each connection
+    // starts one instance of the template, which is never enabled.
+    file!(
+        "hx-credseal.socket",
+        "hx-credseal.socket",
+        Dest::Unit,
+        Enable::Now
+    ),
+    file!(
+        "hx-credseal@.service",
+        "hx-credseal@.service",
         Dest::Unit,
         Enable::No
     ),

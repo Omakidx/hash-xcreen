@@ -186,10 +186,15 @@ fn the_service_is_root_hardened_and_matches_the_daemons_paths() {
             "{c}"
         );
     }
-    // N7: the pepper comes from a systemd credential.
+    // N7: the pepper comes from a systemd credential; so do the backup key and privd's sealing key
+    // (docs/ipc.md decisions 34 and 37): all three lines are always there, in this order, plain.
     assert_eq!(
-        one(&u, "Service", "LoadCredentialEncrypted"),
-        "pepper:/etc/hx/creds/pepper.cred"
+        u["Service"]["LoadCredentialEncrypted"],
+        [
+            "pepper:/etc/hx/creds/pepper.cred",
+            "backup-key:/etc/hx/creds/backup-key.cred",
+            "privd-recipient:/etc/hx/creds/privd-recipient.cred"
+        ]
     );
     // N10: no packet leaves or reaches the daemon itself, and DAC_OVERRIDE is gone.
     assert_eq!(one(&u, "Service", "IPAddressDeny"), "any");
@@ -339,4 +344,107 @@ fn the_rescue_helper_restarts_exactly_the_privd_units_with_fixed_arguments() {
     }
     assert_eq!(RESET_ARGS[0], "reset-failed");
     assert_eq!(START_ARGS[0], "start");
+}
+
+// ----- the sealing unit (docs/ipc.md section 2.2, decision 30) ---------------------------------
+
+#[test]
+fn the_credseal_socket_is_root_only_one_instance_per_connection_and_always_enabled() {
+    use hx_agent::install::units::{self, Enable};
+    let u = parse(&read("hx-credseal.socket"));
+    assert_eq!(one(&u, "Socket", "ListenStream"), "/run/hx/credseal.sock");
+    assert_eq!(one(&u, "Socket", "SocketUser"), "root");
+    assert_eq!(one(&u, "Socket", "SocketMode"), "0600");
+    assert_eq!(one(&u, "Socket", "Accept"), "yes");
+    assert_eq!(one(&u, "Socket", "MaxConnections"), "2");
+    // No group or other access can be added, and the template is the service (no Service= line).
+    assert!(!u["Socket"].contains_key("SocketGroup"));
+    assert!(!u["Socket"].contains_key("Service"));
+    // /run/hx comes from tmpfiles.
+    assert!(words(&u, "Unit", "After").contains(&"systemd-tmpfiles-setup.service".to_string()));
+    // Only the socket is enabled, and always (not conditional on drive-client.json).
+    assert_eq!(
+        units::find("hx-credseal.socket").unwrap().enable,
+        Enable::Now
+    );
+    assert_eq!(
+        units::find("hx-credseal@.service").unwrap().enable,
+        Enable::No,
+        "the template is started by a connection and never enabled"
+    );
+}
+
+#[test]
+fn the_credseal_instance_runs_one_fixed_command_with_the_documented_hardening() {
+    let u = parse(&read("hx-credseal@.service"));
+    let s = &u["Service"];
+    // One fixed command: nothing in a connection can change the argv, the name, the key mode or
+    // the output. No instance specifier reaches it, and there is no environment.
+    assert_eq!(
+        one(&u, "Service", "ExecStart"),
+        "/usr/bin/systemd-creds encrypt --name=drive-token - -"
+    );
+    assert!(!one(&u, "Service", "ExecStart").contains('%'));
+    for k in ["Environment", "EnvironmentFile", "PassEnvironment"] {
+        assert!(!s.contains_key(k), "{k}");
+    }
+    assert!(
+        !one(&u, "Service", "ExecStart").contains("--with-key"),
+        "the key mode stays at its default"
+    );
+    assert_eq!(one(&u, "Service", "StandardInput"), "socket");
+    assert_eq!(one(&u, "Service", "StandardOutput"), "socket");
+    // A systemd-creds warning must never land in the ciphertext stream.
+    assert_eq!(one(&u, "Service", "StandardError"), "journal");
+    assert_eq!(one(&u, "Service", "User"), "root");
+    // The one capability, to open the TPM device; not the tss group (a missing group fails the start).
+    assert_eq!(
+        one(&u, "Service", "CapabilityBoundingSet"),
+        "CAP_DAC_OVERRIDE"
+    );
+    assert!(!s.contains_key("SupplementaryGroups"));
+    // The device policy: the resource-manager node only.
+    assert_eq!(one(&u, "Service", "DevicePolicy"), "closed");
+    assert_eq!(one(&u, "Service", "DeviceAllow"), "/dev/tpmrm0 rw");
+    for (k, v) in [
+        ("NoNewPrivileges", "yes"),
+        ("ProtectSystem", "strict"),
+        ("ProtectHome", "yes"),
+        ("PrivateTmp", "yes"),
+        ("PrivateNetwork", "yes"),
+        ("IPAddressDeny", "any"),
+        ("RestrictAddressFamilies", "AF_UNIX"),
+        ("SystemCallFilter", "@system-service"),
+        ("SystemCallArchitectures", "native"),
+        ("MemoryDenyWriteExecute", "yes"),
+        ("LockPersonality", "yes"),
+        ("RestrictNamespaces", "yes"),
+        ("RestrictSUIDSGID", "yes"),
+        ("RestrictRealtime", "yes"),
+        ("ProtectKernelTunables", "yes"),
+        ("ProtectKernelModules", "yes"),
+        ("ProtectKernelLogs", "yes"),
+        ("ProtectControlGroups", "yes"),
+        ("ProtectClock", "yes"),
+        ("ProtectHostname", "yes"),
+        ("ProtectProc", "invisible"),
+        ("KeyringMode", "private"),
+        ("LimitCORE", "0"),
+        ("MemoryMax", "64M"),
+        ("RuntimeMaxSec", "20"),
+        ("CollectMode", "inactive-or-failed"),
+        ("PrivateIPC", "yes"),
+    ] {
+        assert_eq!(one(&u, "Service", k), v, "{k}");
+    }
+    // The agent's own directories are out of sight (systemd-creds needs the credential store key
+    // and the TPM, not these).
+    assert_eq!(
+        words(&u, "Service", "InaccessiblePaths"),
+        ["-/etc/hx", "-/var/lib/hx", "-/var/lib/hx-gatewayd"],
+        "each with the - prefix: a missing path must not fail the unit"
+    );
+    // It writes nothing and installs nothing: no writable path, no [Install] section.
+    assert!(!s.contains_key("ReadWritePaths"));
+    assert!(!u.contains_key("Install"));
 }

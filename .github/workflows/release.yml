@@ -53,6 +53,10 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
+          # The Drive helper's OAuth client (ipc.md section 29 a): the gate checks that the repository
+          # variables are provisioned and valid. Through env only, never echoed (release/drive-client.sh).
+          HX_DRIVE_CLIENT_ID: ${{ vars.HX_DRIVE_CLIENT_ID }}
+          HX_DRIVE_CLIENT_SECRET: ${{ vars.HX_DRIVE_CLIENT_SECRET }}
         run: |
           set -eu
           version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"$/\1/p' Cargo.toml | head -n 1)
@@ -492,6 +496,15 @@ jobs:
           done
           [ -f "desktop/hx-desktop-${VERSION}-x86_64.AppImage" ] || { echo "::error::the AppImage is missing"; exit 1; }
           ls -l desktop
+      - name: Write drive-client.json (the Drive helper's OAuth client)
+        # Through env only: the values are never in argv or shell text, nothing is traced or echoed,
+        # and the script refuses anything but 1 to 256 printable ASCII bytes without a quote or a
+        # backslash. An installed-app client secret is not confidential (Google's own rule), but it
+        # is still never printed.
+        env:
+          HX_DRIVE_CLIENT_ID: ${{ vars.HX_DRIVE_CLIENT_ID }}
+          HX_DRIVE_CLIENT_SECRET: ${{ vars.HX_DRIVE_CLIENT_SECRET }}
+        run: sh release/drive-client.sh write drive-client.json
       - name: Assemble (deterministic ustar tarball, at most 256 MiB)
         env:
           VERSION: ${{ needs.gate.outputs.version }}
@@ -505,8 +518,11 @@ jobs:
             cp "$d/hx-session.deb" "sessions/$n/"
             cp "$d/hx-session.deb" "debs/hx-session_${n}_${VERSION}.deb"
           done
+          # The file must pass the rules of a real release (shape of a Google client id, no fake
+          # value) right before it is shipped; nothing is printed but the rule that fails.
+          sh release/drive-client.sh check --real drive-client.json
           sh release/assemble.sh --version "$VERSION" --bin-dir in/agent --session-dir sessions \
-            --out dist --source-date-epoch "$SDE"
+            --out dist --source-date-epoch "$SDE" --drive-client drive-client.json
           cp installer/install.sh dist/install.sh
       - name: Manifest
         env:

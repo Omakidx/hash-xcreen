@@ -65,8 +65,15 @@ fn a_provisioned_key_is_a_valid_minisign_key_and_the_two_differ() {
 
 #[test]
 fn the_release_gate_blocks_exactly_while_a_key_is_unprovisioned() {
+    // Check 9 (the Drive OAuth client) needs values that pass the rules of a real release; these
+    // are made up (not real), so that the answer depends on the keys alone.
     let out = Command::new("sh")
         .arg(repo().join("release/gate.sh"))
+        .env(
+            "HX_DRIVE_CLIENT_ID",
+            "1234567890-testclientidabc.apps.googleusercontent.com",
+        )
+        .env("HX_DRIVE_CLIENT_SECRET", "GOCSPX-test-secret-value")
         .output()
         .unwrap();
     // The gate blocks while either key set is unprovisioned: the release keys, and (maintainer

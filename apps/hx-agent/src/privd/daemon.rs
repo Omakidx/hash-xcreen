@@ -38,6 +38,7 @@ use super::log;
 use super::pepper::Pepper;
 use super::probe::{HostProbe, SystemProbe};
 use super::progress::ProgressSender;
+use super::recipient::{self, Recipient};
 use super::runner::{CommandRunner, SystemRunner};
 use super::state::{DesktopRecord, Flag, PhaseKind, PrivdState, StateStore};
 use super::update::UpdateDeps;
@@ -156,6 +157,8 @@ pub struct Daemon<T: Transport + Clone + 'static> {
     state: Mutex<PrivdState>,
     pub(crate) limiter: Mutex<Limiter>,
     pub(crate) pepper: Pepper,
+    /// The sealing key (`$CREDENTIALS_DIRECTORY/privd-recipient`), read once at start (ipc.md 2).
+    pub(crate) recipient: Recipient,
     pub(crate) locks: Locks,
     pub(crate) catalog: Catalog,
     conns: Arc<ConnCounter>,
@@ -226,6 +229,9 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
         let store = StateStore::open(&cfg.state_dir)?;
         let state = store.load_state()?;
         let pepper = Pepper::load(cfg.credentials_dir.as_deref(), &store.path("pepper.key"))?;
+        let recipient = Recipient::load(cfg.credentials_dir.as_deref(), cfg.backup_owner);
+        recipient.warn_if_malformed();
+        recipient::warn_if_owner_key_invalid(&store.path("owner-key"));
         let limiter = Limiter::load(deps.clock.clone(), store.clone())?;
         let update_deps = UpdateDeps::system(
             deps.runner.clone(),
@@ -251,6 +257,7 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
             state: Mutex::new(state),
             limiter: Mutex::new(limiter),
             pepper,
+            recipient,
             locks: Locks::new(),
             catalog,
             conns: Arc::new(ConnCounter::default()),

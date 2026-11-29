@@ -54,6 +54,14 @@ MemoryMax=1G
 # unit does not start without it. The installer (1E) creates it before enabling the units, see
 # apps/hx-agent/src/privd/README.md ("The pepper").
 LoadCredentialEncrypted=pepper:/etc/hx/creds/pepper.cred
+# The backup repository key (ipc.md 2, decision 37) and privd's X25519 sealing key (decision 34),
+# made by the installer's credentials stage like the pepper. These lines are ALWAYS here and
+# systemd does not start a unit whose credential cannot be loaded, so the units stage refuses to
+# install this unit while either file is missing (apps/hx-agent/src/install/stages/files.rs; a test
+# pins it). A host that only self-updated keeps its old unit without the lines until the installer
+# runs again, and answers BACKUP_NOT_CONFIGURED meanwhile.
+LoadCredentialEncrypted=backup-key:/etc/hx/creds/backup-key.cred
+LoadCredentialEncrypted=privd-recipient:/etc/hx/creds/privd-recipient.cred
 
 # State (/var/lib/hx, 0700) and the audit log (/var/log/hx, 0750) are the only places the daemon
 # owns; ReadWritePaths below are the host files it must write: the persisted nftables ruleset

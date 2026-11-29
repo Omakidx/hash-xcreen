@@ -5,6 +5,7 @@
 #
 #   release/make-test-release.sh --out DIR [--version V] [--channel stable|beta]
 #       [--bin-dir DIR] [--session-dir DIR] [--timestamp UNIX] [--min-previous V] [--key-dir DIR]
+#       [--drive-client FILE | --no-drive-client]
 #
 # DIR (must not exist, or be empty) receives:
 #   hx-<V>-x86_64.tar.gz          deterministic ustar tarball (release/assemble.sh)
@@ -27,6 +28,11 @@
 # build with HX_TEST_RELEASE_PUBKEY="$(cat DIR/current/key.line)", then run this script again with
 # --bin-dir and the same --key-dir. Nothing is written to DIR/private in that case.
 #
+# The tarball carries a drive-client.json (docs/ipc.md section 29 a): by default a FAKE one with
+# obviously fake values (never a real client id or secret), so that the installer's tests enable
+# hx-drive.socket; --drive-client FILE ships another file (it is checked), --no-drive-client leaves it
+# out (the installer then skips the socket and warns).
+#
 # Defaults: --version is the workspace version, --channel stable, --timestamp now. Without
 # --bin-dir the binaries are small shell stubs (the stub hx-agent prints how it was started and
 # whether it holds the install lock); without --session-dir the four hx-session.deb files are
@@ -41,7 +47,7 @@ root=$(cd "$here/.." && pwd)
 
 die() { echo "make-test-release.sh: $*" >&2; exit 2; }
 
-out='' version='' channel=stable bin='' sess='' ts='' minprev='' keydir=''
+out='' version='' channel=stable bin='' sess='' ts='' minprev='' keydir='' dclient='' nodclient=0
 while [ $# -gt 0 ]; do
     case $1 in
     --out) out=${2:?}; shift 2 ;;
@@ -52,6 +58,8 @@ while [ $# -gt 0 ]; do
     --timestamp) ts=${2:?}; shift 2 ;;
     --min-previous) minprev=${2:?}; shift 2 ;;
     --key-dir) keydir=${2:?}; shift 2 ;;
+    --drive-client) dclient=${2:?}; shift 2 ;;
+    --no-drive-client) nodclient=1; shift ;;
     *) die "unknown option $1" ;;
     esac
 done
@@ -103,9 +111,21 @@ if [ -z "$sess" ]; then
     done
 fi
 
+# ---- the Drive helper's OAuth client: a FAKE one unless a file is given ----
+if [ -n "$dclient" ] && [ "$nodclient" -eq 1 ]; then die "--drive-client and --no-drive-client exclude each other"; fi
+if [ "$nodclient" -eq 1 ]; then
+    set -- --no-drive-client
+else
+    if [ -z "$dclient" ]; then
+        dclient=$work/drive-client.json
+        printf '%s\n' '{"client_id":"fake-test-client-id.apps.invalid","client_secret":"FAKE-TEST-SECRET-not-a-real-value"}' >"$dclient"
+    fi
+    set -- --drive-client "$dclient"
+fi
+
 # ---- tarball, manifest ----
 sh "$here/assemble.sh" --version "$version" --bin-dir "$bin" --session-dir "$sess" --out "$out" \
-    --source-date-epoch "$ts"
+    --source-date-epoch "$ts" "$@"
 art="$out/hx-$version-x86_64.tar.gz"
 if [ -n "$minprev" ]; then
     sh "$here/manifest.sh" --version "$version" --channel "$channel" --artifact "$art" \

@@ -966,14 +966,28 @@ impl Harness {
         incus: FakeIncus,
         runner: Arc<FakeRunner>,
     ) -> Self {
+        Self::start_custom(gateway_uid, probe, incus, runner, |_, _| {})
+    }
+
+    /// Like [`Harness::start_with`], and `setup(config, directory)` runs before the daemon is
+    /// built: a test puts files in the directory (a credentials directory, an `owner-key`) and
+    /// points the configuration at them.
+    pub fn start_custom(
+        gateway_uid: u32,
+        probe: FakeProbe,
+        incus: FakeIncus,
+        runner: Arc<FakeRunner>,
+        setup: impl FnOnce(&mut PrivdConfig, &std::path::Path),
+    ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = PrivdConfig::for_tests(
+        let mut cfg = PrivdConfig::for_tests(
             dir.path(),
             GatewayIdentity {
                 uid: gateway_uid,
                 gid: gateway_uid,
             },
         );
+        setup(&mut cfg, dir.path());
         let socket = cfg.socket_path.clone();
         // Clean account files: the per-accept group check reads the group file.
         std::fs::write(

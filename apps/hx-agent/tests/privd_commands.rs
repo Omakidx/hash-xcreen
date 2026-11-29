@@ -1338,7 +1338,7 @@ async fn reserved_and_unavailable_commands_answer_unimplemented() {
         }),
         Command::GetRecoveryKeyBox(Default::default()),
         Command::ConfirmRecoveryKey(Default::default()),
-        Command::GetRecipientKey(Default::default()),
+        // GetRecipientKey is implemented since W5c-2 (privd_recipient.rs).
         // CheckUpdate, ApplyUpdate and RollbackUpdate are implemented (privd_update_*.rs).
     ] {
         let r = run(&h, Role::Gateway, c).await;
