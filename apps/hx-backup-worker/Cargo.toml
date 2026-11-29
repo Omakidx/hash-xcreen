@@ -60,6 +60,9 @@ zeroize.workspace = true
 
 [dev-dependencies]
 libc = "0.2"
+# `drive_token_json`, the builder privd uses, must produce what `Token::parse` reads (a test in
+# `drive/creds.rs`). A dev-dependency only: the worker's normal dependencies do not change.
+hx-ipc = { workspace = true, features = ["repo", "privd"] }
 # The fake Google server of the Drive tests: a test CA made at test time, served over TLS.
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util"] }

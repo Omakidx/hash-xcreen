@@ -595,6 +595,28 @@ pub fn is_drive_token_value(value: &[u8]) -> bool {
         && value.iter().all(|b| is_drive_token_char(*b))
 }
 
+/// The text before the token in the credential's JSON (docs/ipc.md 29 b).
+const TOKEN_JSON_PREFIX: &[u8] = br#"{"refresh_token": ""#;
+/// The text after it.
+const TOKEN_JSON_SUFFIX: &[u8] = br#""}"#;
+
+/// Builds the Drive token credential `{"refresh_token": "<value>"}` **by hand**, in one
+/// `Zeroizing` buffer (no `serde_json`, which would leave copies), and returns it with the range
+/// where `value` sits. `value` must already satisfy [`is_drive_token_value`]: nothing in that set
+/// needs escaping. The Drive helper's `Token::parse` reads this shape (tested in
+/// `hx-backup-worker`).
+pub fn drive_token_json(value: &[u8]) -> (zeroize::Zeroizing<Vec<u8>>, std::ops::Range<usize>) {
+    let mut json = zeroize::Zeroizing::new(Vec::with_capacity(
+        TOKEN_JSON_PREFIX.len() + value.len() + TOKEN_JSON_SUFFIX.len(),
+    ));
+    json.extend_from_slice(TOKEN_JSON_PREFIX);
+    let start = json.len();
+    json.extend_from_slice(value);
+    let end = json.len();
+    json.extend_from_slice(TOKEN_JSON_SUFFIX);
+    (json, start..end)
+}
+
 /// Checks a received secret against the slot that declared it: exact length, and for plain
 /// passwords no `\n`, `\r` or NUL (the `hx_provision::Secrets::with_user_password` rules).
 ///

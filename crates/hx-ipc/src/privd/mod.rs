@@ -29,8 +29,8 @@ pub use commands::{
     is_valid_update_version, is_valid_username_syntax, snapshot_kind_of,
 };
 pub use validate::{
-    check_secret_against_slot, is_drive_token_char, is_drive_token_value, validate_frame,
-    validate_request,
+    check_secret_against_slot, drive_token_json, is_drive_token_char, is_drive_token_value,
+    validate_frame, validate_request,
 };
 
 /// Generated `hx.privd.v1` types.
