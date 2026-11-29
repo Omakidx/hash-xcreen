@@ -206,6 +206,8 @@ fn command_name(c: &Cmd) -> &'static str {
         Cmd::UpdateApply { .. } => "update apply",
         Cmd::UpdateRollback { .. } => "update rollback",
         Cmd::Uninstall { .. } => "uninstall",
+        Cmd::OwnerEnrol { .. } => "owner enrol",
+        Cmd::BackupDriveToken { .. } => "backup drive-token",
         Cmd::Install(_) => "install",
         Cmd::PortRuleApply => "port-rule apply",
         Cmd::InternalEmptyDir { .. } => "__empty-dir",

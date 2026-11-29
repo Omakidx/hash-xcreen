@@ -33,6 +33,8 @@ snapshots list|create [--desktop main] | delete <name> [--desktop main]
 logs [-f|--follow] [-n <lines>] [--journal] [--audit]
 update check | apply [<version>] [--yes] | rollback [--yes]
 uninstall [--keep-desktop | --destroy-desktop] [--yes]
+owner enrol <public-key> [--replace]
+backup drive-token [--desktop main]
 install --interactive | --pair | --ssh | --token <t> --token-on-command-line  [options]      (see "install" below)
 port-rule apply
 help [command]    --help    --version
@@ -66,6 +68,8 @@ placed in a writable directory never receives a token, a verifier or a command.
 | `pin set` | hidden prompt (twice); Argon2id in the CLI; privd `PepperEnrol` (purpose `PIN`); gatewayd `ListDevices` (with `--device`), `SetPinVerifier` |
 | `pin reset-lockout` | privd `ResetLockout`. Asks for a typed `yes` unless `--yes`. |
 | `setup begin` / `extend` / `finish` | privd `BeginSetup` / `ExtendSetup` / `FinishSetup`, then gatewayd `SetupWindow` (open / extend / close), so that both agree. If gatewayd cannot be updated the command fails and says privd already changed. Afterwards gatewayd `Status` is read once, best effort, to show the setup binding and job (see below); if that read fails the line is left out and the command still succeeds. |
+| `owner enrol <key> [--replace]` | privd `EnrolOwnerKey` (Admin). `<key>` is 64 hexadecimal digits, an X25519 **public** key, so it may be an argument. Prints the key id (8 hex digits: the first 4 bytes of SHA-256 of the key) to compare with the id the app shows. Without `--replace`, an existing owner-key file, valid or not, is refused. The file privd writes is the type byte `0x01` and the key (ipc.md 6.13, decision 48). |
+| `backup drive-token [--desktop main]` | privd `SetBackupCredentials` with the plain `DRIVE_TOKEN` secret frame (the Admin exception, ipc.md 5.2). The token is read once at a hidden prompt on `/dev/tty` (it is pasted, so there is no second entry), checked (16 to 1024 characters of `A-Z a-z 0-9 . _ ~ / + = -`) before anything is sent, and never shown. There is **no** `--token`, `--stdin` or file form: stdin, argv and the environment carry no secret (decision 49); the unattended path is the installer's stdin record 5 (ipc.md 5.4). Refused with `RESOURCE_EXHAUSTED` (`JOB_RUNNING`, exit 4) while a backup job runs: try again when it ends. Without a terminal: exit 8. The sealing unit must be installed (`FAILED_PRECONDITION`, `BACKUP_NOT_CONFIGURED` otherwise; run `sudo hx-agent install` again). |
 | `desktop start` / `stop` / `restart` | privd `StartDesktop` / `StopDesktop` / `RestartDesktop` |
 | `desktop limits` | privd `GetDesktop`; with a value, `SetLimits` (the fields not given keep their current value). Says when a restart is needed. |
 | `desktop password` | hidden prompt (twice); privd `SetUserPassword` (secret frame; Admin needs no current password), `PepperEnrol` (purpose `PASSWORD`); gatewayd `SetPasswordVerifier`. `--verifier-only` skips the first call: it only refreshes gatewayd's verifier after the password was changed inside the desktop with `passwd`. **privd has no check-only command, so that password is not verified against the desktop**: it is typed twice and the CLI says so; a wrong entry makes re-pairing by password fail until the command is run again (`verified_against_desktop` is false in the JSON). |
@@ -175,7 +179,7 @@ with the existing install.
 
 ## Secrets
 
-A Linux password, a PIN and a pairing token are **only** ever
+A Linux password, a PIN, a pairing token and a Google Drive refresh token (`backup drive-token`) are **only** ever
 
 1. typed at a hidden prompt on `/dev/tty` (echo and signal characters off while typing, restored
    afterwards on every exit path; the terminal's interrupt, quit and suspend characters abort the
@@ -185,7 +189,10 @@ A Linux password, a PIN and a pairing token are **only** ever
 
 held in zeroizing memory, and sent as a **kind-2 secret frame** (ipc.md 5.2): never in argv, the
 environment, a file, a protobuf field or a log. `--password` and `--pin` do not exist (they are
-refused with an explanation).
+refused with an explanation), and neither do `--token`, `--stdin` or a file option for
+`backup drive-token` (refused with the same kind of explanation; the unattended path for that token
+is the installer's stdin record 5). An owner **public** key (`owner enrol`) is not a secret and is an
+argument.
 
 `pairing token --token <t> --token-on-command-line` exists for **unattended** installs only; without
 the explicit flag `--token` is refused (exit 2), so a token never reaches argv by accident. It is
@@ -292,5 +299,6 @@ Times are Unix seconds with the suffix `_unix_s`.
 
 * **Offline registry edits** when gatewayd is down (ipc.md section 9 says `hx-agent devices` *may*
   do them, as the gatewayd uid after `setresuid`): `devices` needs gatewayd running.
-* `owner enrol` (the Phase 2 `EnrolOwnerKey`) and the Phase 2 backup commands.
+* The Phase 2 backup commands other than `backup drive-token`: `backup recovery-key` arrives with
+  W5c-4.
 * `UpgradeIncus` (reserved, `UNIMPLEMENTED` in privd).

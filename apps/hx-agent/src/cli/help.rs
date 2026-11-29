@@ -79,6 +79,25 @@ const BLOCKS: &[(&str, &str)] = &[
 ",
     ),
     (
+        "owner",
+        "\
+  owner enrol <public-key> [--replace]
+                                  Enrol the owner's X25519 public key (64 hexadecimal digits; it
+                                  is public, so it may be an argument). Prints its key id; compare
+                                  it with the id the app shows. --replace to replace a key.
+",
+    ),
+    (
+        "backup",
+        "\
+  backup drive-token [--desktop main]
+                                  Store the Google Drive refresh token (hidden prompt on the
+                                  terminal: never an argument, a file or a pipe). It is sealed by
+                                  the sealing unit and replaces the previous one; refused while a
+                                  backup job is running.
+",
+    ),
+    (
         "logs",
         "\
   logs [-f|--follow] [-n <lines>] [--journal] [--audit]
