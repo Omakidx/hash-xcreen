@@ -441,7 +441,8 @@ fn the_credseal_instance_runs_one_fixed_command_with_the_documented_hardening() 
     // and the TPM, not these).
     assert_eq!(
         words(&u, "Service", "InaccessiblePaths"),
-        ["/etc/hx", "/var/lib/hx", "/var/lib/hx-gatewayd", "/home"]
+        ["-/etc/hx", "-/var/lib/hx", "-/var/lib/hx-gatewayd"],
+        "each with the - prefix: a missing path must not fail the unit"
     );
     // It writes nothing and installs nothing: no writable path, no [Install] section.
     assert!(!s.contains_key("ReadWritePaths"));

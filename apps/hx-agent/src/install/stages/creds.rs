@@ -71,10 +71,12 @@ fn present(p: &Path) -> Result<bool> {
 /// (docs/architecture.md 5.7).
 fn refuse_new_backup_key_if_a_repository_may_exist(ctx: &Ctx<'_>) -> Result<()> {
     let remedy = "restore backup-key.cred from a copy, or install on a fresh server and restore with the recovery key; the installer never makes a new backup key while a Drive repository may exist, because it could not open it";
-    if std::fs::symlink_metadata(ctx.paths.at(&cred_abs("drive-token"))).is_ok() {
-        return Err(InstallError::internal(format!(
-            "backup-key.cred is missing but drive-token.cred exists, so a backup repository may exist: {remedy}"
-        )));
+    for f in ["drive-token.cred", "drive-token.cred.old"] {
+        if std::fs::symlink_metadata(ctx.paths.at(&format!("{}/{f}", paths::CREDS_DIR))).is_ok() {
+            return Err(InstallError::internal(format!(
+                "backup-key.cred is missing but {f} exists, so a backup repository may exist: {remedy}"
+            )));
+        }
     }
     let dir = ctx.paths.at("/var/lib/hx/backup");
     match std::fs::read_dir(&dir) {
@@ -124,6 +126,10 @@ fn seal(ctx: &mut Ctx<'_>, name: &str, plain: &[u8]) -> Result<()> {
     }
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
     std::fs::File::open(&tmp)?.sync_all()?;
+    // The flag is on disk BEFORE the new credential is in place, so a crash at any later point
+    // can never leave a new credential while a running privd is not due for a restart.
+    ctx.state.privd_restart_needed = true;
+    ctx.save_state()?;
     std::fs::rename(&tmp, &fin)?;
     // The rename is durable only once the directory is (a crash must not forget a credential that
     // a later step already depends on).
@@ -136,8 +142,6 @@ fn seal(ctx: &mut Ctx<'_>, name: &str, plain: &[u8]) -> Result<()> {
             .sync_all()?;
     }
     ctx.state.created_file(&cred_abs(name));
-    // A running privd reads its credentials only at start: the units stage restarts it.
-    ctx.state.privd_restart_needed = true;
     Ok(())
 }
 

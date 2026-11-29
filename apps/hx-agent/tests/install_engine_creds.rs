@@ -709,3 +709,86 @@ fn the_drive_socket_follows_the_client_file_in_both_directions_on_every_run() {
     );
     assert!(warnings(&m).iter().all(|w| !w.contains("hx-drive.socket")));
 }
+
+// ----- review round 2 ---------------------------------------------------------------------------
+
+fn drive_warnings(m: &Machine) -> Vec<String> {
+    warnings(m)
+        .into_iter()
+        .filter(|w| w.contains("hx-drive.socket"))
+        .collect()
+}
+
+#[test]
+fn the_restart_flag_survives_a_crash_between_sealing_and_the_end_of_the_stage() {
+    let (mut m, _d) = installed_with(None);
+    for n in ["backup-key", "privd-recipient"] {
+        std::fs::remove_file(path(&m, &cred(n))).unwrap();
+    }
+    // backup-key is sealed and renamed into place; sealing privd-recipient then fails.
+    m.runner
+        .fail_on(Tool::SystemdCreds, "--name=privd-recipient", 1, Some(1));
+    assert_ne!(rerun(&mut m), 0);
+    assert_eq!(m.result()["stage"], "credentials");
+    assert!(
+        exists(&m, &cred("backup-key")),
+        "the new credential is in place"
+    );
+    assert!(
+        m.state().unwrap().privd_restart_needed,
+        "and the flag was on disk before it was"
+    );
+    // The operator repairs the other credential by hand; the next run seals nothing at all, and
+    // still restarts privd because of the flag that was saved.
+    let sk = RecipientSecretKey::generate().unwrap();
+    seal_by_hand(&m, "privd-recipient", &sk.to_bytes()[..]);
+    assert_eq!(rerun(&mut m), 0, "{}", String::from_utf8_lossy(&m.err));
+    assert!(encrypts(&m).is_empty(), "{:?}", encrypts(&m));
+    assert_eq!(privd_restarts(&m), 1);
+    assert!(!m.state().unwrap().privd_restart_needed);
+}
+
+#[test]
+fn a_drive_token_copy_kept_as_old_also_blocks_a_new_backup_key() {
+    let (mut m, _d) = installed_with(None);
+    std::fs::write(path(&m, "/etc/hx/creds/drive-token.cred.old"), b"sealed").unwrap();
+    std::fs::remove_file(path(&m, &cred("backup-key"))).unwrap();
+    assert_ne!(rerun(&mut m), 0);
+    let msg = m.result()["message"].as_str().unwrap().to_owned();
+    assert!(
+        msg.contains("drive-token.cred.old") && msg.contains("recovery key"),
+        "{msg}"
+    );
+    assert!(!exists(&m, &cred("backup-key")));
+}
+
+#[test]
+fn the_drive_socket_warning_is_printed_once_per_run() {
+    // Socket off, file missing: the stage is skipped and the warning comes from the check.
+    let (mut m, _d) = installed_with(None);
+    assert_eq!(drive_warnings(&m).len(), 1, "{:?}", warnings(&m));
+    assert_eq!(rerun(&mut m), 0);
+    assert_eq!(stage_state(&m, "units"), "skip");
+    assert_eq!(drive_warnings(&m).len(), 1, "{:?}", warnings(&m));
+    // Another reason for the stage to run (a regenerated credential): the check's warning is held
+    // back and the run prints it, once.
+    std::fs::remove_file(path(&m, &cred("privd-recipient"))).unwrap();
+    assert_eq!(rerun(&mut m), 0);
+    assert_eq!(stage_state(&m, "units"), "done");
+    assert_eq!(drive_warnings(&m).len(), 1, "{:?}", warnings(&m));
+}
+
+#[test]
+fn a_drive_socket_that_cannot_be_disabled_is_reported() {
+    let (mut m, _d) = installed_with(Some(GOOD_CLIENT));
+    std::fs::write(path(&m, paths::DRIVE_CLIENT), b"{}").unwrap();
+    m.runner
+        .fail_on(Tool::Systemctl, "disable --now hx-drive.socket", 1, None);
+    assert_eq!(rerun(&mut m), 0, "{}", String::from_utf8_lossy(&m.err));
+    let w = drive_warnings(&m);
+    assert!(
+        w.iter().any(|w| w.contains("could not be disabled")),
+        "{w:?}"
+    );
+    assert!(w.iter().any(|w| w.contains("not valid")), "{w:?}");
+}

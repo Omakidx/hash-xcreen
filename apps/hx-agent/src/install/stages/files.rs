@@ -435,6 +435,7 @@ fn drive_socket_warning(name: &str, why: &str) -> String {
 
 /// Done-check of `units`: files, enablement, activity, privd answering, the socket's port.
 pub fn units_check(ctx: &mut Ctx<'_>) -> Result<bool> {
+    let mut pending_warning: Option<String> = None;
     for f in unit_rows() {
         if !file_matches(ctx, &system_path(f), f.text.as_bytes(), 0o644) {
             return Ok(false);
@@ -468,7 +469,9 @@ pub fn units_check(ctx: &mut Ctx<'_>) -> Result<bool> {
                     Ok(()) if !on => return Ok(false),
                     Ok(()) => {}
                     Err(_) if any => return Ok(false),
-                    Err(why) => ctx.warn("units", &drive_socket_warning(f.name, &why)),
+                    // Held back: the warning is printed only if the stage is skipped. If a later
+                    // check sends the stage to run, `units_run` prints it, once.
+                    Err(why) => pending_warning = Some(drive_socket_warning(f.name, &why)),
                 }
             }
             Enable::No => {}
@@ -477,7 +480,11 @@ pub fn units_check(ctx: &mut Ctx<'_>) -> Result<bool> {
     if ctx.state.created.socket_port != ctx.opts.port || ctx.state.privd_restart_needed {
         return Ok(false);
     }
-    Ok(ctx.daemons.hello().is_ok() && ctx.daemons.host_info().is_ok())
+    let done = ctx.daemons.hello().is_ok() && ctx.daemons.host_info().is_ok();
+    if done && let Some(w) = pending_warning {
+        ctx.warn("units", &w);
+    }
+    Ok(done)
 }
 
 /// Writes the units, reloads systemd, enables and starts them, and waits for privd.
@@ -528,10 +535,22 @@ pub fn units_run(ctx: &mut Ctx<'_>) -> Result<Outcome> {
                 }
                 Err(why) => {
                     // A socket that was enabled by an earlier release is turned off again.
-                    let _ = ctx.run(
-                        Call::new(Tool::Systemctl, &["disable", "--now", f.name]).timeout_secs(120),
-                    );
+                    let off = ctx
+                        .run(
+                            Call::new(Tool::Systemctl, &["disable", "--now", f.name])
+                                .timeout_secs(120),
+                        )
+                        .is_ok_and(|o| o.ok());
                     ctx.warn("units", &drive_socket_warning(f.name, &why));
+                    if !off {
+                        ctx.warn(
+                            "units",
+                            &format!(
+                                "{} could not be disabled; run: systemctl disable --now {}",
+                                f.name, f.name
+                            ),
+                        );
+                    }
                 }
             },
             Enable::No => {}

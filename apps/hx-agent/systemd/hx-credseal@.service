@@ -60,6 +60,8 @@ ProtectHostname=yes
 ProtectProc=invisible
 KeyringMode=private
 PrivateIPC=yes
-InaccessiblePaths=/etc/hx /var/lib/hx /var/lib/hx-gatewayd /home
+# The `-` prefixes matter: a missing path would otherwise fail the unit (226/NAMESPACE). /home is
+# covered by ProtectHome=yes.
+InaccessiblePaths=-/etc/hx -/var/lib/hx -/var/lib/hx-gatewayd
 LimitCORE=0
 MemoryMax=64M
