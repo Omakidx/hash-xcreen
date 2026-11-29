@@ -77,6 +77,16 @@ enum ErrorDetail {
   ERROR_DETAIL_RESTORE_PENDING = 19;
   // A backup record cannot be read or written.
   ERROR_DETAIL_BACKUP_RECORD = 20;
+  // Gateway GenerateRecoveryKey while 2 or more recovery keys are live (docs/ipc.md 6.14).
+  ERROR_DETAIL_RECOVERY_KEY_LIMIT = 21;
+  // An INIT found the repository already there (GetRecoveryKeyBox of that job); an Administrator
+  // resolves it with adopt_existing.
+  ERROR_DETAIL_REPOSITORY_EXISTS = 22;
+  // keys.json says a repository exists and a job found none; an Administrator moves keys.json
+  // aside and generates a key again.
+  ERROR_DETAIL_NO_REPOSITORY = 23;
+  // BackupCancel from Gateway while a GenerateRecoveryKey job (INIT or KEYS) is active.
+  ERROR_DETAIL_KEY_JOB = 24;
 }
 
 message Error {
@@ -113,9 +123,16 @@ enum SecretKind {
   SECRET_KIND_USER_PASSWORD = 1;
   SECRET_KIND_CURRENT_PASSWORD = 2;
   SECRET_KIND_MAC_INPUT = 3;
-  // Phase 2: sealed only.
+  // Phase 2: sealed from either role, plain from Admin only and only in SetBackupCredentials
+  // (docs/ipc.md 5.2, decision 31).
   SECRET_KIND_DRIVE_TOKEN = 4;
+  // Withdrawn: a request that carries it is INVALID_ARGUMENT. The number is reserved, never reused.
   SECRET_KIND_BACKUP_KEY = 5;
+  // Phase 2 (decision 43): sealed only, never plain. Accepted by no command before 2C.
+  SECRET_KIND_RECOVERY_KEY = 6;
+  // Phase 2 (decision 46): sealed only; the owner's acknowledgement of a recovery key, accepted by
+  // ConfirmRecoveryKey only. The sealed value is the 32-byte rustic key id.
+  SECRET_KIND_RECOVERY_ACK = 7;
 }
 
 // Declares one kind-2 secret frame that follows the Request (section 5.2).
@@ -125,9 +142,10 @@ message SecretSlot {
   SecretKind kind = 2;
   bool sealed = 3;
   uint32 length = 4;
-  // Reserved for the Phase 2 sealed form: 16 bytes issued by BeginSecretUpload.
+  // Sealed form: 16 bytes issued by BeginSecretUpload (empty for a plain slot).
   bytes upload_nonce = 5;
-  // Reserved for the Phase 2 sealed form.
+  // Sealed form: the key id (docs/ipc.md 5.2, decision 33) of the owner key that authenticated
+  // the box.
   uint32 signer_key_id = 6;
 }
 
@@ -461,7 +479,7 @@ message RecordEventRequest {
   string label = 3;
 }
 
-// Reserved for Phase 2: UNIMPLEMENTED until the first sealed secret exists.
+// Reserved until W5c-3 (docs/ipc.md 6.14): UNIMPLEMENTED. kind must be DRIVE_TOKEN.
 message BeginSecretUploadRequest {
   SecretKind kind = 1;
   string desktop_id = 2;
@@ -470,9 +488,43 @@ message BeginSecretUploadRequest {
 // Phase 2 commands that stay reserved (section 6.14): named now so that adding fields later is
 // not a breaking change; each answers UNIMPLEMENTED until its code lands.
 message SetBackupScheduleRequest {}
-message SetBackupCredentialsRequest {}
 message RestoreConfirmRequest {}
-message GenerateRecoveryKeyRequest {}
+
+// W5c-3 (docs/ipc.md 6.14), reserved until then. Secret slot 0 is DRIVE_TOKEN, sealed (any role)
+// or plain (Admin only).
+message SetBackupCredentialsRequest {
+  string desktop_id = 1;
+}
+
+// W5c-4 (docs/ipc.md 6.14), reserved until then.
+message GenerateRecoveryKeyRequest {
+  string desktop_id = 1;
+  // Admin only (decision 42): 32-byte X25519 public key to seal the recovery key to instead of
+  // the enrolled owner key.
+  optional bytes recipient_public_key = 2;
+  // Admin only: at most 4 distinct rustic key ids of 32 bytes each, removed by the KEYS job.
+  repeated bytes remove_key_ids = 3;
+  // Admin only: the repository already exists and keys.json does not know it; run a KEYS job
+  // with the host key and adopt the repository's other key ids.
+  optional bool adopt_existing = 4;
+}
+
+// W5c-4 (docs/ipc.md 6.14), reserved until then. Secret slot 0 is a sealed RECOVERY_ACK whose
+// plaintext is rustic_key_id. Both roles.
+message ConfirmRecoveryKeyRequest {
+  string desktop_id = 1;
+  // 16 bytes: the job GenerateRecoveryKey returned.
+  bytes job_id = 2;
+  // 32 bytes: the rustic key id of the key the user re-typed.
+  bytes rustic_key_id = 3;
+}
+
+// W5c-4 (docs/ipc.md 6.14), reserved until then. Class R: the answer is ciphertext.
+message GetRecoveryKeyBoxRequest {
+  string desktop_id = 1;
+  // The 16 bytes GenerateRecoveryKey returned.
+  bytes job_id = 2;
+}
 
 // ----- Phase 2 backup and restore commands (section 6.14, W5b-1) -----
 // No request takes a path, a snapshot name, a repository location or a secret. job_id is the 16
@@ -604,6 +656,8 @@ message Request {
     GenerateRecoveryKeyRequest generate_recovery_key = 71;
     DiscardRestoreRequest discard_restore = 72;
     SetClientPresenceRequest set_client_presence = 73;
+    GetRecoveryKeyBoxRequest get_recovery_key_box = 74;
+    ConfirmRecoveryKeyRequest confirm_recovery_key = 75;
   }
 }
 
@@ -929,6 +983,34 @@ message RecordEventResult {}
 message BeginSecretUploadResult {
   // 16 random bytes.
   bytes upload_nonce = 1;
+  // Seconds the nonce stays valid (600).
+  uint32 expires_in_s = 2;
+  // privd's clock: clients derive not_after from it, never from their own (docs/ipc.md 5.2).
+  uint64 server_time_unix = 3;
+}
+
+message ConfirmRecoveryKeyResult {}
+
+message SetBackupCredentialsResult {
+  // A credential existed and was replaced.
+  bool replaced = 1;
+}
+
+message GenerateRecoveryKeyResult {
+  // 16 bytes.
+  bytes job_id = 1;
+  // INIT the first time, KEYS afterwards.
+  BackupJobKind kind = 2;
+}
+
+message GetRecoveryKeyBoxResult {
+  // The 32-byte rustic key id (an aad value of docs/ipc.md 34), not the u32 id of an X25519 key.
+  bytes rustic_key_id = 1;
+  // The Auth-mode box, enc || ciphertext || tag (78 bytes), made by privd for the owner key.
+  bytes sealed = 2;
+  // The u32 key id of the public key the box is sealed to, so that a client can tell that its
+  // owner key changed.
+  uint32 recipient_key_id = 3;
 }
 
 // ----- Phase 2 results (section 6.14). These mirror hx.repo.v1 values so that this file stays
@@ -1224,6 +1306,10 @@ message Response {
     PepperEnrolResult pepper_enrol = 41;
     RecordEventResult record_event = 42;
     BeginSecretUploadResult begin_secret_upload = 43;
+    SetBackupCredentialsResult set_backup_credentials = 65;
+    GenerateRecoveryKeyResult generate_recovery_key = 71;
+    GetRecoveryKeyBoxResult get_recovery_key_box = 74;
+    ConfirmRecoveryKeyResult confirm_recovery_key = 75;
     BackupRunResult backup_run = 60;
     BackupCancelResult backup_cancel = 61;
     BackupStatusResult backup_status = 62;

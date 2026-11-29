@@ -497,7 +497,7 @@ async fn a_secret_frame_without_a_request_closes_the_connection() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rule_9_a_secret_of_the_wrong_kind_or_a_plain_token_is_invalid_and_the_stream_stays_in_sync()
+async fn rule_9_a_wrong_kind_is_invalid_a_gateway_plain_token_is_denied_and_the_stream_stays_in_sync()
  {
     let h = Harness::start(me());
     open_window(&h).await;
@@ -522,24 +522,29 @@ async fn rule_9_a_secret_of_the_wrong_kind_or_a_plain_token_is_invalid_and_the_s
     ping(&mut c, 8);
     expect_pong(&mut c, 8);
 
-    // A plain DRIVE_TOKEN (Phase 2 secrets are sealed only) is invalid, too.
+    // A plain DRIVE_TOKEN from the Gateway role is PERMISSION_DENIED (the Admin exception of
+    // ipc.md 5.2, decision 31): the slot itself is valid (16 to 1 024 token characters).
     let plain = F::Request(pb::Request {
         request_id: 4,
         secret_slots: vec![pb::SecretSlot {
             slot: 0,
             kind: pb::SecretKind::DriveToken as i32,
             sealed: false,
-            length: 10,
+            length: 40,
             ..Default::default()
         }],
-        command: Some(Command::SetBackupCredentials(Default::default())),
+        command: Some(Command::SetBackupCredentials(
+            pb::SetBackupCredentialsRequest {
+                desktop_id: "main".into(),
+            },
+        )),
         ..Default::default()
     });
     let body = pb::Frame { frame: Some(plain) }.encode_to_vec();
     c.send_raw(&raw_frame(1, &body));
-    c.send_secret(4, 0, &[7; 10]);
+    c.send_secret(4, 0, &[b'a'; 40]);
     let r = c.wait_response(4);
-    assert_eq!(err_of(&r).0, ErrorCode::InvalidArgument);
+    assert_eq!(err_of(&r).0, ErrorCode::PermissionDenied);
     ping(&mut c, 9);
     expect_pong(&mut c, 9);
 }
@@ -995,4 +1000,29 @@ async fn n11_a_slow_host_refresh_at_start_does_not_block_the_accept_loop() {
         "the first Hello waited {:?} for the refresh",
         started.elapsed()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admin_plain_drive_token_is_valid_and_still_unimplemented() {
+    // W5c-1: the Admin exception passes validation and authorization; the command itself stays
+    // reserved until W5c-3.
+    let h = Harness::start(me());
+    open_window(&h).await;
+    let mut req = request(
+        1,
+        Command::SetBackupCredentials(pb::SetBackupCredentialsRequest {
+            desktop_id: "main".into(),
+        }),
+    );
+    req.secret_slots = vec![pb::SecretSlot {
+        slot: 0,
+        kind: pb::SecretKind::DriveToken as i32,
+        sealed: false,
+        length: 40,
+        ..Default::default()
+    }];
+    let mut ctx = Ctx::new(Role::Admin);
+    ctx.secrets = vec![Some(hx_ipc::secret::Secret::new(vec![b'a'; 40]))];
+    let r = h.daemon.handle(req, ctx).await;
+    assert_eq!(err_of(&r).0, ErrorCode::Unimplemented, "{r:?}");
 }

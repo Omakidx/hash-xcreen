@@ -1327,7 +1327,7 @@ async fn reserved_and_unavailable_commands_answer_unimplemented() {
     let h = Harness::start(GW);
     make_ready(&h).await;
     for c in [
-        // The five Phase 2 commands that stay reserved after W5b-1 (ipc.md 6.14).
+        // The Phase 2 commands that stay reserved (ipc.md 6.14; W5c-1 adds GetRecoveryKeyBox).
         Command::SetBackupSchedule(Default::default()),
         Command::SetBackupCredentials(Default::default()),
         Command::RestoreConfirm(Default::default()),
@@ -1336,6 +1336,8 @@ async fn reserved_and_unavailable_commands_answer_unimplemented() {
             kind: pb::SecretKind::DriveToken as i32,
             desktop_id: "main".into(),
         }),
+        Command::GetRecoveryKeyBox(Default::default()),
+        Command::ConfirmRecoveryKey(Default::default()),
         Command::GetRecipientKey(Default::default()),
         // CheckUpdate, ApplyUpdate and RollbackUpdate are implemented (privd_update_*.rs).
     ] {

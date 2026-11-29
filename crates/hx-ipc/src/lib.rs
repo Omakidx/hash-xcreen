@@ -78,7 +78,8 @@
 //! * the time limits (5 s hello, 5 s body, 10 minute idle) are constants for the I/O layer
 //!   (`privd::HELLO_TIMEOUT` and friends); this crate never sleeps;
 //! * `mlockall`, `PR_SET_DUMPABLE` and `openat2` belong to privd and gatewayd themselves;
-//! * the HPKE sealed form of secrets (Phase 2): only the proto fields are reserved;
+//! * the HPKE sealing of secrets (Phase 2): `hx_crypto::sealed` implements it; this crate only
+//!   validates the shape of the slots and the new messages;
 //! * the H.264 Annex B / SPS sanity check of `docs/ipc.md` section 15.1 (it needs the stream
 //!   state of the relay and belongs with the gateway's media path).
 

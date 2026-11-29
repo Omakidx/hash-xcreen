@@ -143,7 +143,7 @@ fn every_command() -> Vec<Command> {
             limit: 64,
         }),
         Command::SetBackupSchedule(SetBackupScheduleRequest {}),
-        Command::SetBackupCredentials(SetBackupCredentialsRequest {}),
+        Command::SetBackupCredentials(SetBackupCredentialsRequest { desktop_id: id() }),
         Command::VerifyBackup(VerifyBackupRequest {
             desktop_id: id(),
             read_data_percent: 5,
@@ -163,7 +163,21 @@ fn every_command() -> Vec<Command> {
             watch_s: 0,
         }),
         Command::RestoreConfirm(RestoreConfirmRequest {}),
-        Command::GenerateRecoveryKey(GenerateRecoveryKeyRequest {}),
+        Command::GenerateRecoveryKey(GenerateRecoveryKeyRequest {
+            desktop_id: id(),
+            recipient_public_key: None,
+            remove_key_ids: vec![],
+            adopt_existing: None,
+        }),
+        Command::GetRecoveryKeyBox(GetRecoveryKeyBoxRequest {
+            desktop_id: id(),
+            job_id: vec![4; 16].into(),
+        }),
+        Command::ConfirmRecoveryKey(ConfirmRecoveryKeyRequest {
+            desktop_id: id(),
+            job_id: vec![4; 16].into(),
+            rustic_key_id: vec![5; 32].into(),
+        }),
         Command::DiscardRestore(DiscardRestoreRequest { desktop_id: id() }),
         Command::SetClientPresence(SetClientPresenceRequest {
             desktop_id: id(),
@@ -191,6 +205,22 @@ fn slots_for(cmd: &Command) -> Vec<pb::SecretSlot> {
         Command::PepperVerify(_) | Command::PepperEnrol(_) => {
             vec![plain(0, SecretKind::MacInput, 32)]
         }
+        Command::ConfirmRecoveryKey(_) => vec![pb::SecretSlot {
+            slot: 0,
+            kind: SecretKind::RecoveryAck as i32,
+            sealed: true,
+            length: 88,
+            upload_nonce: vec![5; 16].into(),
+            signer_key_id: 1,
+        }],
+        Command::SetBackupCredentials(_) => vec![pb::SecretSlot {
+            slot: 0,
+            kind: SecretKind::DriveToken as i32,
+            sealed: true,
+            length: 120,
+            upload_nonce: vec![5; 16].into(),
+            signer_key_id: 0xdead_beef,
+        }],
         _ => vec![],
     }
 }
@@ -224,8 +254,8 @@ fn round_trip(frame: &pb::Frame, to: Side) -> pb::Frame {
 fn every_command_of_the_contract_exists_and_round_trips() {
     let all = every_command();
     let names: BTreeSet<_> = all.iter().map(|c| command_info(c).name).collect();
-    assert_eq!(all.len(), 48);
-    assert_eq!(names.len(), 48, "names are distinct");
+    assert_eq!(all.len(), 50);
+    assert_eq!(names.len(), 50, "names are distinct");
     for expect in [
         "GetHostInfo",
         "GetRecipientKey",
@@ -273,6 +303,8 @@ fn every_command_of_the_contract_exists_and_round_trips() {
         "RestoreStatus",
         "RestoreConfirm",
         "GenerateRecoveryKey",
+        "GetRecoveryKeyBox",
+        "ConfirmRecoveryKey",
         "DiscardRestore",
         "SetClientPresence",
     ] {
@@ -344,8 +376,10 @@ fn command_classes_follow_section_5_1() {
             "SetBackupCredentials",
             "RestoreConfirm",
             "GenerateRecoveryKey",
+            "GetRecoveryKeyBox",
+            "ConfirmRecoveryKey",
         ]),
-        "five Phase 2 commands stay reserved after W5b-1, and UpgradeIncus"
+        "seven Phase 2 commands stay reserved (W5c adds GetRecoveryKeyBox and ConfirmRecoveryKey), and UpgradeIncus"
     );
     assert_eq!(
         command_info(&every_command()[6]).max_deadline_ms,
@@ -497,6 +531,275 @@ fn gateway_denied_table_over_commands_arguments_and_phases() {
 }
 
 #[test]
+fn plain_drive_token_and_recovery_arguments_are_admin_only() {
+    use pb::Phase::{Ready, SetupOpen, Uninitialized};
+    let slot = |sealed: bool| pb::SecretSlot {
+        slot: 0,
+        kind: SecretKind::DriveToken as i32,
+        sealed,
+        length: if sealed { 120 } else { 40 },
+        upload_nonce: if sealed {
+            vec![1; 16].into()
+        } else {
+            Default::default()
+        },
+        signer_key_id: 0,
+    };
+    let sbc = |sealed: bool| pb::Request {
+        request_id: 1,
+        deadline_ms: 0,
+        secret_slots: vec![slot(sealed)],
+        command: Some(Command::SetBackupCredentials(
+            pb::SetBackupCredentialsRequest {
+                desktop_id: ID.into(),
+            },
+        )),
+    };
+    // Both forms are structurally valid; the role decides (decision 31).
+    assert!(privd::validate_request(&sbc(true)).is_ok());
+    assert!(privd::validate_request(&sbc(false)).is_ok());
+    for phase in [Uninitialized, SetupOpen, Ready] {
+        assert!(
+            privd::gateway_denied(&sbc(true), phase).is_none(),
+            "sealed, {phase:?}"
+        );
+        assert!(
+            privd::gateway_denied(&sbc(false), phase).is_some(),
+            "plain, {phase:?}"
+        );
+    }
+    // GenerateRecoveryKey: the recipient key and the removal list are Admin-only arguments.
+    let grk = |recipient: Option<Vec<u8>>, remove: Vec<Vec<u8>>| {
+        Command::GenerateRecoveryKey(pb::GenerateRecoveryKeyRequest {
+            desktop_id: ID.into(),
+            recipient_public_key: recipient.map(Into::into),
+            remove_key_ids: remove.into_iter().map(Into::into).collect(),
+            adopt_existing: None,
+        })
+    };
+    assert_eq!(privd::admin_only_argument(&grk(None, vec![])), None);
+    assert_eq!(
+        privd::admin_only_argument(&grk(Some(vec![9; 32]), vec![])),
+        Some("generate_recovery_key.recipient_public_key")
+    );
+    assert_eq!(
+        privd::admin_only_argument(&grk(None, vec![vec![1; 32]])),
+        Some("generate_recovery_key.remove_key_ids")
+    );
+    for cmd in [grk(Some(vec![9; 32]), vec![]), grk(None, vec![vec![1; 32]])] {
+        for phase in [Uninitialized, SetupOpen, Ready] {
+            assert!(privd::gateway_denied(&request(1, cmd.clone()), phase).is_some());
+        }
+    }
+    // Their syntax.
+    for (cmd, ok) in [
+        (grk(None, vec![]), true),
+        (
+            grk(Some(vec![9; 32]), (1..=4).map(|i| vec![i; 32]).collect()),
+            true,
+        ),
+        (grk(Some(vec![9; 31]), vec![]), false),
+        (grk(None, vec![vec![1; 31]]), false),
+        (grk(None, (1..=5).map(|i| vec![i; 32]).collect()), false),
+        (grk(None, vec![vec![1; 32], vec![1; 32]]), false), // duplicate ids
+        (grk(None, vec![vec![1; 32], vec![2; 32]]), true),
+    ] {
+        assert_eq!(privd::validate_request(&request(1, cmd)).is_ok(), ok);
+    }
+    // adopt_existing is an Admin-only argument, by presence (even at false).
+    for v in [true, false] {
+        let c = Command::GenerateRecoveryKey(pb::GenerateRecoveryKeyRequest {
+            desktop_id: ID.into(),
+            adopt_existing: Some(v),
+            ..Default::default()
+        });
+        assert_eq!(
+            privd::admin_only_argument(&c),
+            Some("generate_recovery_key.adopt_existing")
+        );
+    }
+    // The result: kind is INIT or KEYS only.
+    let result = |kind: pb::BackupJobKind| pb::Frame {
+        frame: Some(pb::frame::Frame::Response(pb::Response {
+            request_id: 1,
+            result: Some(pb::response::Result::GenerateRecoveryKey(
+                pb::GenerateRecoveryKeyResult {
+                    job_id: vec![1; 16].into(),
+                    kind: kind as i32,
+                },
+            )),
+        })),
+    };
+    assert!(privd::validate_frame(&result(pb::BackupJobKind::Init), Side::Client).is_ok());
+    assert!(privd::validate_frame(&result(pb::BackupJobKind::Keys), Side::Client).is_ok());
+    assert!(privd::validate_frame(&result(pb::BackupJobKind::Backup), Side::Client).is_err());
+    assert!(privd::validate_frame(&result(pb::BackupJobKind::Unspecified), Side::Client).is_err());
+    // BeginSecretUpload: nonces are issued for the Drive token and the acknowledgement until 2C.
+    for (kind, ok) in [
+        (SecretKind::DriveToken, true),
+        (SecretKind::RecoveryAck, true),
+        (SecretKind::RecoveryKey, false),
+        (SecretKind::BackupKey, false),
+        (SecretKind::UserPassword, false),
+    ] {
+        let c = Command::BeginSecretUpload(pb::BeginSecretUploadRequest {
+            kind: kind as i32,
+            desktop_id: ID.into(),
+        });
+        assert_eq!(
+            privd::validate_request(&request(1, c)).is_ok(),
+            ok,
+            "{kind:?}"
+        );
+    }
+    // GetRecoveryKeyBox: class R, the job id is 16 bytes.
+    let get = |job: usize| {
+        Command::GetRecoveryKeyBox(pb::GetRecoveryKeyBoxRequest {
+            desktop_id: ID.into(),
+            job_id: vec![1; job].into(),
+        })
+    };
+    assert_eq!(command_info(&get(16)).class, CommandClass::R);
+    assert!(privd::validate_request(&request(1, get(16))).is_ok());
+    assert!(privd::validate_request(&request(1, get(15))).is_err());
+    assert!(privd::gateway_denied(&request(1, get(16)), Ready).is_none());
+}
+
+#[test]
+fn confirm_recovery_key_takes_one_sealed_recovery_ack_and_nothing_else_does() {
+    let slot = |kind: SecretKind, sealed: bool, len: u32, nonce: usize| pb::SecretSlot {
+        slot: 0,
+        kind: kind as i32,
+        sealed,
+        length: len,
+        upload_nonce: vec![1; nonce].into(),
+        signer_key_id: if sealed { 7 } else { 0 },
+    };
+    let confirm = |job: usize, key: usize| {
+        Command::ConfirmRecoveryKey(pb::ConfirmRecoveryKeyRequest {
+            desktop_id: ID.into(),
+            job_id: vec![1; job].into(),
+            rustic_key_id: vec![2; key].into(),
+        })
+    };
+    let with = |cmd: Command, slots: Vec<pb::SecretSlot>| {
+        privd::validate_request(&pb::Request {
+            request_id: 1,
+            deadline_ms: 0,
+            secret_slots: slots,
+            command: Some(cmd),
+        })
+    };
+    let ack = || slot(SecretKind::RecoveryAck, true, 88, 16);
+    assert!(with(confirm(16, 32), vec![ack()]).is_ok());
+    assert!(with(confirm(15, 32), vec![ack()]).is_err(), "job id");
+    assert!(with(confirm(16, 31), vec![ack()]).is_err(), "rustic key id");
+    assert!(
+        with(confirm(16, 32), vec![]).is_err(),
+        "the slot is required"
+    );
+    assert!(
+        with(
+            confirm(16, 32),
+            vec![slot(SecretKind::RecoveryAck, true, 87, 16)]
+        )
+        .is_err(),
+        "exactly 88 bytes"
+    );
+    assert!(
+        with(
+            confirm(16, 32),
+            vec![slot(SecretKind::RecoveryAck, true, 89, 16)]
+        )
+        .is_err()
+    );
+    assert!(
+        with(
+            confirm(16, 32),
+            vec![slot(SecretKind::RecoveryAck, false, 32, 0)]
+        )
+        .is_err(),
+        "sealed only"
+    );
+    assert!(
+        with(
+            confirm(16, 32),
+            vec![slot(SecretKind::RecoveryAck, true, 88, 0)]
+        )
+        .is_err()
+    );
+    for other in [
+        SecretKind::DriveToken,
+        SecretKind::RecoveryKey,
+        SecretKind::BackupKey,
+    ] {
+        assert!(
+            with(confirm(16, 32), vec![slot(other, true, 88, 16)]).is_err(),
+            "{other:?} is not an acknowledgement"
+        );
+    }
+    // No other command takes a RECOVERY_ACK.
+    let sbc = Command::SetBackupCredentials(pb::SetBackupCredentialsRequest {
+        desktop_id: ID.into(),
+    });
+    assert!(with(sbc, vec![ack()]).is_err());
+    let cd = Command::CreateDesktop(pb::CreateDesktopRequest {
+        desktop_id: ID.into(),
+        ..Default::default()
+    });
+    assert!(with(cd, vec![ack()]).is_err());
+    // Class A, both roles, reserved until W5c-4; 10 s.
+    let info = command_info(&confirm(16, 32));
+    assert_eq!(info.class, CommandClass::A);
+    assert!(info.reserved);
+    assert_eq!(info.max_deadline_ms, Some(10_000));
+    assert!(privd::gateway_denied(&request(1, confirm(16, 32)), pb::Phase::Ready).is_none());
+}
+
+#[test]
+fn begin_secret_upload_returns_the_servers_clock() {
+    let frame = |t: u64, nonce: usize| pb::Frame {
+        frame: Some(pb::frame::Frame::Response(pb::Response {
+            request_id: 1,
+            result: Some(pb::response::Result::BeginSecretUpload(
+                pb::BeginSecretUploadResult {
+                    upload_nonce: vec![2; nonce].into(),
+                    expires_in_s: 600,
+                    server_time_unix: t,
+                },
+            )),
+        })),
+    };
+    assert!(privd::validate_frame(&frame(1_800_000_000, 16), Side::Client).is_ok());
+    assert!(privd::validate_frame(&frame(0, 16), Side::Client).is_err());
+    assert!(privd::validate_frame(&frame(1, 15), Side::Client).is_err());
+}
+
+#[test]
+fn plain_drive_token_characters_are_checked_against_the_slot() {
+    let plain = |length| pb::SecretSlot {
+        slot: 0,
+        kind: SecretKind::DriveToken as i32,
+        sealed: false,
+        length,
+        ..Default::default()
+    };
+    let ok = b"1//0gAbc-_.~+/=Z9aaaa";
+    assert!(
+        privd::check_secret_against_slot(&plain(ok.len() as u32), &Secret::new(ok.to_vec()))
+            .is_ok()
+    );
+    for c in [b'"', b'\\', b' ', b'\n', 0u8, b'{', 0xc3] {
+        let mut v = ok.to_vec();
+        v[5] = c;
+        assert!(
+            privd::check_secret_against_slot(&plain(v.len() as u32), &Secret::new(v)).is_err(),
+            "{c:#x}"
+        );
+    }
+}
+
+#[test]
 fn every_result_variant_and_error_code_round_trips() {
     use pb::response::Result as R;
     use pb::*;
@@ -622,6 +925,19 @@ fn every_result_variant_and_error_code_round_trips() {
         R::RecordEvent(RecordEventResult {}),
         R::BeginSecretUpload(BeginSecretUploadResult {
             upload_nonce: vec![2; 16].into(),
+            expires_in_s: 600,
+            server_time_unix: 1_800_000_000,
+        }),
+        R::ConfirmRecoveryKey(ConfirmRecoveryKeyResult {}),
+        R::SetBackupCredentials(SetBackupCredentialsResult { replaced: true }),
+        R::GenerateRecoveryKey(GenerateRecoveryKeyResult {
+            job_id: vec![6; 16].into(),
+            kind: BackupJobKind::Init as i32,
+        }),
+        R::GetRecoveryKeyBox(GetRecoveryKeyBoxResult {
+            rustic_key_id: vec![7; 32].into(),
+            sealed: vec![8; 78].into(),
+            recipient_key_id: 0xdead_beef,
         }),
         R::BackupRun(BackupRunResult {
             job_id: vec![3; 16].into(),
@@ -696,7 +1012,7 @@ fn every_result_variant_and_error_code_round_trips() {
             stage: Some(ProgressStage::Build as i32),
         }));
     }
-    assert_eq!(results.len(), 44 + 10);
+    assert_eq!(results.len(), 48 + 10);
     for (i, r) in results.into_iter().enumerate() {
         let f = Frame {
             frame: Some(frame::Frame::Response(Response {
@@ -912,6 +1228,8 @@ fn schema_enums_cover_the_contract_names() {
         "MAC_INPUT",
         "DRIVE_TOKEN",
         "BACKUP_KEY",
+        "RECOVERY_KEY",
+        "RECOVERY_ACK",
     ] {
         assert!(
             SecretKind::from_str_name(&format!("SECRET_KIND_{n}")).is_some(),
@@ -1379,8 +1697,12 @@ fn secret_slots_must_match_the_command_and_the_section_5_2_table() {
         with(vec![slot(0, SecretKind::UserPassword, false, 12, 16)]).is_err(),
         "plain has no nonce"
     );
-    // Drive token and backup key are sealed only; current password and MAC input plain only.
-    let set_creds = Command::SetBackupCredentials(pb::SetBackupCredentialsRequest {});
+    // Drive token: sealed from anyone, plain from Admin (role checked by `gateway_denied`);
+    // recovery key sealed only, accepted by no command; backup key withdrawn in both forms;
+    // current password and MAC input plain only.
+    let set_creds = Command::SetBackupCredentials(pb::SetBackupCredentialsRequest {
+        desktop_id: ID.into(),
+    });
     let sbc = |slots: Vec<pb::SecretSlot>| {
         privd::validate_request(&pb::Request {
             request_id: 1,
@@ -1391,11 +1713,57 @@ fn secret_slots_must_match_the_command_and_the_section_5_2_table() {
     };
     assert!(sbc(vec![slot(0, SecretKind::DriveToken, true, 500, 16)]).is_ok());
     assert!(
-        sbc(vec![slot(0, SecretKind::DriveToken, false, 500, 0)]).is_err(),
-        "a plain DRIVE_TOKEN is INVALID_ARGUMENT"
+        sbc(vec![slot(0, SecretKind::DriveToken, false, 200, 0)]).is_ok(),
+        "a plain DRIVE_TOKEN is valid here (Admin only, see gateway_denied)"
     );
-    assert!(sbc(vec![slot(0, SecretKind::DriveToken, true, 8_183, 16)]).is_err());
-    assert!(sbc(vec![slot(0, SecretKind::DriveToken, true, 8_182, 16)]).is_ok());
+    assert!(sbc(vec![slot(0, SecretKind::DriveToken, false, 15, 0)]).is_err());
+    assert!(sbc(vec![slot(0, SecretKind::DriveToken, false, 16, 0)]).is_ok());
+    assert!(sbc(vec![slot(0, SecretKind::DriveToken, false, 1_024, 0)]).is_ok());
+    assert!(sbc(vec![slot(0, SecretKind::DriveToken, false, 1_025, 0)]).is_err());
+    assert!(
+        sbc(vec![slot(0, SecretKind::DriveToken, false, 200, 16)]).is_err(),
+        "a plain slot has no nonce"
+    );
+    assert!(sbc(vec![slot(0, SecretKind::DriveToken, true, 71, 16)]).is_err());
+    assert!(sbc(vec![slot(0, SecretKind::DriveToken, true, 72, 16)]).is_ok());
+    assert!(sbc(vec![slot(0, SecretKind::DriveToken, true, 1_080, 16)]).is_ok());
+    assert!(sbc(vec![slot(0, SecretKind::DriveToken, true, 1_081, 16)]).is_err());
+    assert!(
+        sbc(vec![slot(0, SecretKind::DriveToken, true, 500, 0)]).is_err(),
+        "sealed needs a nonce"
+    );
+    assert!(sbc(vec![]).is_err(), "the slot is required");
+    assert!(
+        sbc(vec![slot(0, SecretKind::BackupKey, true, 500, 16)]).is_err(),
+        "a sealed BACKUP_KEY is INVALID_ARGUMENT (withdrawn)"
+    );
+    assert!(sbc(vec![slot(0, SecretKind::BackupKey, false, 500, 0)]).is_err());
+    assert!(
+        sbc(vec![slot(0, SecretKind::RecoveryKey, true, 86, 16)]).is_err(),
+        "no command takes RECOVERY_KEY before 2C"
+    );
+    assert!(
+        sbc(vec![
+            slot(0, SecretKind::DriveToken, true, 500, 16),
+            slot(1, SecretKind::DriveToken, true, 500, 16)
+        ])
+        .is_err(),
+        "one slot only"
+    );
+    // RECOVERY_KEY is sealed only, wherever it is declared.
+    let rk = |sealed: bool, len, nonce| {
+        let s = slot(0, SecretKind::RecoveryKey, sealed, len, nonce);
+        privd::validate_request(&pb::Request {
+            request_id: 1,
+            deadline_ms: 0,
+            secret_slots: vec![s],
+            command: Some(Command::CreateDesktop(pb::CreateDesktopRequest {
+                desktop_id: ID.into(),
+                ..Default::default()
+            })),
+        })
+    };
+    assert!(rk(false, 30, 0).is_err() && rk(true, 86, 16).is_err());
     let sup = Command::SetUserPassword(pb::SetUserPasswordRequest {
         desktop_id: ID.into(),
     });
@@ -1917,10 +2285,10 @@ fn backup_results_are_bounded_before_they_are_sent() {
     };
     assert!(privd::encode_message(&big, Side::Client).is_ok());
     // The new error details are known values; unknown ones are not.
-    for d in 15..=20 {
+    for d in 15..=24 {
         assert!(ErrorDetail::try_from(d).is_ok(), "{d}");
     }
-    assert!(ErrorDetail::try_from(21).is_err());
+    assert!(ErrorDetail::try_from(25).is_err());
 }
 
 #[test]

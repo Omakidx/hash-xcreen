@@ -369,7 +369,7 @@ async fn over_the_socket_a_watch_with_no_job_answers_at_once_and_the_bounds_are_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_five_commands_that_stay_reserved_still_answer_unimplemented() {
+async fn the_commands_that_stay_reserved_still_answer_unimplemented() {
     let h = Harness::start(me());
     ready(&h).await;
     for c in [
@@ -381,6 +381,8 @@ async fn the_five_commands_that_stay_reserved_still_answer_unimplemented() {
             kind: pb::SecretKind::DriveToken as i32,
             desktop_id: "main".into(),
         }),
+        Command::GetRecoveryKeyBox(Default::default()),
+        Command::ConfirmRecoveryKey(Default::default()),
     ] {
         let r = call(&h, Role::Gateway, c).await;
         assert_eq!(err(&r).code(), ErrorCode::Unimplemented, "{r:?}");

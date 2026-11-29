@@ -6,6 +6,7 @@
 //! * [`secrets`]: pairing tokens, short codes and PINs (redacted, zeroized).
 //! * [`pairing`]: the pairing window and both sides of the SPAKE2 exchange
 //!   ([`pair_device`] for clients).
+//! * [`sealed`]: HPKE (RFC 9180) sealing of the Drive token and the recovery key for `hx-privd`.
 //! * [`pin`]: Argon2id PIN hashes and the backoff schedule.
 //! * [`registry`]: the [`DeviceRegistry`] trait with file and memory implementations.
 //! * [`auth`]: the server-side [`Authenticator`] that turns a `PendingSession` into a paired
@@ -32,6 +33,7 @@ pub mod pairing;
 pub mod pin;
 pub mod registry;
 pub mod reinstate_client;
+pub mod sealed;
 pub mod secrets;
 pub mod server_admin;
 pub mod session;

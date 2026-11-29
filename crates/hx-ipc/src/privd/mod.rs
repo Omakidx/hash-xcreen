@@ -55,6 +55,24 @@ pub const MAX_PASSWORD_BYTES: usize = 1_024;
 pub const MAC_LEN: usize = 32;
 /// Length of `upload_nonce`.
 pub const UPLOAD_NONCE_LEN: usize = 16;
+/// Bytes a sealed box adds to its value (docs/ipc.md section 5.2): `enc` 32, `not_after` 8, tag 16.
+pub const SEALED_OVERHEAD: usize = 56;
+/// Shortest `DRIVE_TOKEN` value: the refresh token rule of docs/ipc.md section 29 b.
+pub const DRIVE_TOKEN_MIN_LEN: usize = 16;
+/// Longest `DRIVE_TOKEN` value.
+pub const DRIVE_TOKEN_MAX_LEN: usize = 1_024;
+/// Length of an X25519 public key (`EnrolOwnerKey`, `GenerateRecoveryKey.recipient_public_key`).
+pub const X25519_KEY_LEN: usize = 32;
+/// Length of a rustic key id.
+pub const RUSTIC_KEY_ID_LEN: usize = 32;
+/// Most `GenerateRecoveryKey.remove_key_ids`, and so most keys one `KEYS` job removes.
+pub const MAX_REMOVE_KEY_IDS: usize = 4;
+/// Length of the recovery key box of `GetRecoveryKeyBox`: `enc` 32, the 30-character key, tag 16.
+pub const RECOVERY_BOX_LEN: usize = 78;
+/// Length of a sealed `RECOVERY_KEY` upload: `enc` 32, `not_after` 8, the 30-character key, tag 16.
+pub const SEALED_RECOVERY_KEY_LEN: usize = 86;
+/// Length of a sealed `RECOVERY_ACK` upload: `enc` 32, `not_after` 8, the 32-byte key id, tag 16.
+pub const SEALED_RECOVERY_ACK_LEN: usize = 88;
 
 /// Maximum length of `Hello.software`.
 pub const MAX_SOFTWARE_LEN: usize = 64;

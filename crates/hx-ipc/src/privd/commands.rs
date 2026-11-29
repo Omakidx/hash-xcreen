@@ -29,8 +29,9 @@ pub struct CommandInfo {
     pub reserved: bool,
     /// The command's maximum deadline in milliseconds: the value of section 8 where it gives
     /// one, otherwise the value chosen in this table (also listed in section 8). `None` only
-    /// for reserved commands, which answer `UNIMPLEMENTED` at once and use
-    /// [`DEFAULT_DEADLINE_MS`].
+    /// for reserved commands whose contract is not written yet, which answer `UNIMPLEMENTED` at
+    /// once and use [`DEFAULT_DEADLINE_MS`]; the W5c commands carry the deadlines of section 6.14
+    /// although they are still reserved.
     pub max_deadline_ms: Option<u32>,
 }
 
@@ -112,19 +113,21 @@ pub fn command_info(cmd: &Command) -> CommandInfo {
         Command::PepperVerify(_) => info("PepperVerify", A, false, S30),
         Command::PepperEnrol(_) => info("PepperEnrol", A, false, S30),
         Command::RecordEvent(_) => info("RecordEvent", A, false, S10),
-        Command::BeginSecretUpload(_) => info("BeginSecretUpload", A, true, None),
+        Command::BeginSecretUpload(_) => info("BeginSecretUpload", A, true, S10),
         Command::BackupRun(_) => info("BackupRun", A, false, S60),
         Command::BackupCancel(_) => info("BackupCancel", A, false, S10),
         Command::BackupStatus(_) => info("BackupStatus", R, false, WATCH),
         Command::ListBackups(_) => info("ListBackups", R, false, S10),
         Command::SetBackupSchedule(_) => info("SetBackupSchedule", A, true, None),
-        Command::SetBackupCredentials(_) => info("SetBackupCredentials", A, true, None),
+        Command::SetBackupCredentials(_) => info("SetBackupCredentials", A, true, S60),
         Command::VerifyBackup(_) => info("VerifyBackup", A, false, S60),
         Command::PruneBackups(_) => info("PruneBackups", A, false, S60),
         Command::RestoreStart(_) => info("RestoreStart", A, false, M2),
         Command::RestoreStatus(_) => info("RestoreStatus", R, false, WATCH),
         Command::RestoreConfirm(_) => info("RestoreConfirm", A, true, None),
-        Command::GenerateRecoveryKey(_) => info("GenerateRecoveryKey", A, true, None),
+        Command::GenerateRecoveryKey(_) => info("GenerateRecoveryKey", A, true, S60),
+        Command::GetRecoveryKeyBox(_) => info("GetRecoveryKeyBox", R, true, S10),
+        Command::ConfirmRecoveryKey(_) => info("ConfirmRecoveryKey", A, true, S10),
         Command::DiscardRestore(_) => info("DiscardRestore", A, false, M2),
         Command::SetClientPresence(_) => info("SetClientPresence", A, false, S10),
     }
@@ -138,6 +141,8 @@ pub fn command_info(cmd: &Command) -> CommandInfo {
 /// Rules implemented:
 /// * class `X` commands are never allowed to Gateway (section 5.1);
 /// * Admin-only arguments, by presence ([`admin_only_argument`]);
+/// * a **plain** `DRIVE_TOKEN` slot in `SetBackupCredentials`: the Admin exception of section
+///   5.2 (decision 31); from Gateway it is `PERMISSION_DENIED`;
 /// * `DeleteSnapshot`: Gateway may delete `manual` snapshots only (section 6.10);
 /// * `SetUserPassword`: the `CURRENT_PASSWORD` slot (a second slot) is required unless the phase
 ///   is `SETUP_OPEN` (section 6.9). Whether it is *correct* is checked by privd against the
@@ -174,6 +179,14 @@ pub fn gateway_denied(req: &super::pb::Request, phase: super::pb::Phase) -> Opti
         Command::DeleteSnapshot(r) if snapshot_kind_of(&r.name) != Some("manual") => {
             Some("delete_snapshot.name: Gateway may delete manual snapshots only")
         }
+        Command::SetBackupCredentials(_)
+            if req
+                .secret_slots
+                .iter()
+                .any(|s| !s.sealed && s.kind == super::pb::SecretKind::DriveToken as i32) =>
+        {
+            Some("set_backup_credentials: a plain DRIVE_TOKEN is Admin only")
+        }
         Command::SetUserPassword(_)
             if req.secret_slots.len() < 2 && phase != super::pb::Phase::SetupOpen =>
         {
@@ -206,6 +219,17 @@ pub fn admin_only_argument(cmd: &Command) -> Option<&'static str> {
             }
         }
         Command::CreateDesktop(r) if r.image_file.is_some() => Some("create_desktop.image_file"),
+        Command::GenerateRecoveryKey(r) => {
+            if r.recipient_public_key.is_some() {
+                Some("generate_recovery_key.recipient_public_key")
+            } else if !r.remove_key_ids.is_empty() {
+                Some("generate_recovery_key.remove_key_ids")
+            } else if r.adopt_existing.is_some() {
+                Some("generate_recovery_key.adopt_existing")
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
