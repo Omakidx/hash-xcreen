@@ -147,7 +147,7 @@ else
 
     # ---- 9. the Drive helper's OAuth client is provisioned and valid ----
     if [ -n "$dclient" ]; then
-        if sh "$here/drive-client.sh" check "$dclient" 2>"$tmp/dc.err"; then
+        if sh "$here/drive-client.sh" check --real "$dclient" 2>"$tmp/dc.err"; then
             good "the drive-client.json given is valid"
         else
             bad "the drive-client.json given is not valid: $(sed 's/^drive-client.sh: //' "$tmp/dc.err")"
@@ -184,21 +184,50 @@ else
     bad ".github/workflows/release.yml is missing"
 fi
 
-# ---- 9b. the workflow handles the OAuth client through env only ----
-if [ -f "$wf" ]; then
-    if grep -v '^[[:space:]]*#' "$wf" | grep -Eq '(^|[[:space:];&|(])(set +-[a-zA-Z]*x|set +-o +xtrace)'; then
-        bad "release.yml turns on shell tracing (set -x): the OAuth client could be echoed"
+# ---- 9b. every workflow handles the OAuth client through env only, and never traces the shell ----
+# Over $wf and EVERY file of .github/workflows (comments ignored):
+#   * no shell tracing: `set -x` / `set -o xtrace`, `sh -x`, `bash -eux` and the like, or a `shell:`
+#     line with -x (lines of `shellcheck` are not shell invocations);
+#   * `vars` is matched case-insensitively; `vars[...]` and `toJSON(vars` (which would put every
+#     variable into text) are refused anywhere;
+#   * `vars.HX_DRIVE_CLIENT_*` is accepted only as an entry of a STEP's `env:` block (an `env:` at
+#     eight spaces, its entries at ten), never at job or workflow level and never in shell text.
+dcfiles=''
+[ -f "$wf" ] && dcfiles=$wf
+for f in "$root"/.github/workflows/*.yml "$root"/.github/workflows/*.yaml; do
+    [ -f "$f" ] || continue
+    [ "$f" = "$wf" ] && continue
+    dcfiles="$dcfiles $f"
+done
+for f in $dcfiles; do
+    n=$(basename "$f")
+    code=$(grep -v '^[[:space:]]*#' "$f" | grep -v 'shellcheck' || true)
+    if printf '%s\n' "$code" | grep -Eq '(^|[[:space:];&|(])(set +-[a-zA-Z]*x|set +-o +xtrace|(sh|bash|dash) +-[a-zA-Z]*x|(sh|bash|dash) +-o +xtrace)([[:space:];&|)]|$)|shell:.*[[:space:]]-[a-zA-Z]*x'; then
+        bad "$n turns on shell tracing (-x or xtrace): the OAuth client could be echoed"
     else
-        good "release.yml has no set -x"
+        good "$n has no shell tracing"
     fi
-    stray=$(grep -v '^[[:space:]]*#' "$wf" | grep 'vars\.HX_DRIVE_CLIENT' |
-        grep -Ev '^[[:space:]]+HX_DRIVE_CLIENT_(ID|SECRET):[[:space:]]*\$\{\{[[:space:]]*vars\.HX_DRIVE_CLIENT_(ID|SECRET)[[:space:]]*\}\}[[:space:]]*$' || true)
+    if printf '%s\n' "$code" | grep -Eiq 'vars[[:space:]]*\[|tojson[[:space:]]*\([[:space:]]*vars'; then
+        bad "$n reads the repository variables as a whole (vars[...] or toJSON(vars)): the OAuth client could be put into text"
+    else
+        good "$n does not dump the repository variables"
+    fi
+    stray=$(grep -v '^[[:space:]]*#' "$f" | awk '
+        { line = $0; match(line, /^ */); ind = RLENGTH }
+        line ~ /^[[:space:]]*$/ { next }
+        tolower(line) ~ /vars\.hx_drive_client/ {
+            ok = (line ~ /^          HX_DRIVE_CLIENT_(ID|SECRET): *\$\{\{ *vars\.HX_DRIVE_CLIENT_(ID|SECRET) *\}\} *$/ && parent ~ /^        env: *$/)
+            if (!ok) print line
+            next
+        }
+        ind < 10 { parent = line }
+    ')
     if [ -n "$stray" ]; then
-        bad "release.yml uses vars.HX_DRIVE_CLIENT_* outside an env: entry (never interpolate it into shell text)"
+        bad "$n uses vars.HX_DRIVE_CLIENT_* outside an env: entry of a step (never at job or workflow level, never in shell text, whatever the case)"
     else
-        good "release.yml passes vars.HX_DRIVE_CLIENT_* through env only"
+        good "$n passes vars.HX_DRIVE_CLIENT_* through step env only"
     fi
-fi
+done
 
 # ---- 6. supply chain: SHA-pinned actions in EVERY workflow, no cache in release.yml ----
 # Every `uses:` of every file in .github/workflows (comments ignored) must end in @<40 hex> (a

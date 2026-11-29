@@ -31,9 +31,9 @@ sed -e "s|^KEY_CURRENT=.*|KEY_CURRENT='$(line rel-current)'|" \
     -e "s|^KEY_NEXT=.*|KEY_NEXT='$(line rel-next)'|" \
     "$root/installer/install.sh" >"$tree/installer/install.sh"
 
-# check 9 (the Drive OAuth client) reads these; FAKE values (release/tests/drive-client.sh covers it)
-HX_DRIVE_CLIENT_ID=fake-test-client-id.apps.invalid
-HX_DRIVE_CLIENT_SECRET=FAKE-TEST-SECRET-not-real
+# check 9 (the Drive OAuth client) reads these; made-up values that pass the real-release rules (release/tests/drive-client.sh covers it)
+HX_DRIVE_CLIENT_ID=1234567890-testclientidabc.apps.googleusercontent.com
+HX_DRIVE_CLIENT_SECRET=GOCSPX-test-secret-value
 export HX_DRIVE_CLIENT_ID HX_DRIVE_CLIENT_SECRET
 
 fails=0
