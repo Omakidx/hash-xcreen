@@ -1,7 +1,7 @@
 #!/bin/sh
 # The release gate (design D7), runnable locally and from the `gate` job of release.yml.
 #
-#   release/gate.sh [--tag vX.Y.Z] [--dry-run] [--workflow FILE]
+#   release/gate.sh [--tag vX.Y.Z] [--dry-run] [--workflow FILE] [--drive-client FILE]
 #
 # --dry-run (the workflow_dispatch rehearsal, which signs with a per-run TEST key and publishes
 # nothing) skips checks 2, 3 and 7, the provisioned-key checks.
@@ -31,17 +31,24 @@
 #   4. the compile-time gate exists: feature `release-build` in apps/hx-agent/Cargo.toml and its
 #      const assertion in privd/update/keys.rs (the build itself, with --features release-build,
 #      is the real enforcement and fails on an unprovisioned key).
+#   9. the Drive helper's OAuth client (docs/ipc.md section 29 a, decision 44): a real release must
+#      have a valid drive-client.json. --drive-client FILE checks that file; without it the client is
+#      made from the environment variables HX_DRIVE_CLIENT_ID and HX_DRIVE_CLIENT_SECRET (the
+#      repository variables the workflow passes through `env`), checked by release/drive-client.sh
+#      and never printed. Skipped in a dry run (a test release carries a fake file). The workflow
+#      is also checked: no `set -x`, and the variables only on `env:` lines, never in shell text.
 # `cargo deny` and `cargo audit` are separate jobs of the same workflow.
 set -u
 export LC_ALL=C
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
-tag='' dry=0 wf=''
+tag='' dry=0 wf='' dclient=''
 while [ $# -gt 0 ]; do
     case $1 in
     --tag) tag=${2:?}; shift 2 ;;
     --dry-run) dry=1; shift ;;
     --workflow) wf=${2:?}; shift 2 ;;
+    --drive-client) dclient=${2:?}; shift 2 ;;
     *) echo "gate.sh: unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -137,6 +144,19 @@ else
         done
         if [ -n "$iidc" ] && [ "$iidc" = "$iidn" ]; then bad "image-keys/current.pub and next.pub are the same key"; fi
     fi
+
+    # ---- 9. the Drive helper's OAuth client is provisioned and valid ----
+    if [ -n "$dclient" ]; then
+        if sh "$here/drive-client.sh" check "$dclient" 2>"$tmp/dc.err"; then
+            good "the drive-client.json given is valid"
+        else
+            bad "the drive-client.json given is not valid: $(sed 's/^drive-client.sh: //' "$tmp/dc.err")"
+        fi
+    elif sh "$here/drive-client.sh" write "$tmp/drive-client.json" 2>"$tmp/dc.err"; then
+        good "HX_DRIVE_CLIENT_ID and HX_DRIVE_CLIENT_SECRET are provisioned and valid"
+    else
+        bad "the Drive OAuth client is not provisioned (a release without it would ship a Drive helper that cannot start): $(sed 's/^drive-client.sh: //' "$tmp/dc.err")"
+    fi
 fi
 
 # ---- 4. the compile-time gate exists ----
@@ -162,6 +182,22 @@ if [ -f "$wf" ]; then
     if [ -n "$hit" ]; then bad "release.yml builds with forbidden test features:$hit"; else good "release.yml enables no test-hook feature"; fi
 else
     bad ".github/workflows/release.yml is missing"
+fi
+
+# ---- 9b. the workflow handles the OAuth client through env only ----
+if [ -f "$wf" ]; then
+    if grep -v '^[[:space:]]*#' "$wf" | grep -Eq '(^|[[:space:];&|(])(set +-[a-zA-Z]*x|set +-o +xtrace)'; then
+        bad "release.yml turns on shell tracing (set -x): the OAuth client could be echoed"
+    else
+        good "release.yml has no set -x"
+    fi
+    stray=$(grep -v '^[[:space:]]*#' "$wf" | grep 'vars\.HX_DRIVE_CLIENT' |
+        grep -Ev '^[[:space:]]+HX_DRIVE_CLIENT_(ID|SECRET):[[:space:]]*\$\{\{[[:space:]]*vars\.HX_DRIVE_CLIENT_(ID|SECRET)[[:space:]]*\}\}[[:space:]]*$' || true)
+    if [ -n "$stray" ]; then
+        bad "release.yml uses vars.HX_DRIVE_CLIENT_* outside an env: entry (never interpolate it into shell text)"
+    else
+        good "release.yml passes vars.HX_DRIVE_CLIENT_* through env only"
+    fi
 fi
 
 # ---- 6. supply chain: SHA-pinned actions in EVERY workflow, no cache in release.yml ----

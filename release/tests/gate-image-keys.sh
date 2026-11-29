@@ -20,7 +20,7 @@ line() { tr -d '[:space:]' <"$tmp/k-$1/key.line"; }
 tree="$tmp/tree"
 mkdir -p "$tree/release" "$tree/installer" "$tree/apps/hx-agent/release-keys" \
     "$tree/apps/hx-agent/src/privd/update" "$tree/.github/workflows"
-cp "$root/release/gate.sh" "$tree/release/"
+cp "$root/release/gate.sh" "$root/release/drive-client.sh" "$tree/release/"
 cp "$root/Cargo.toml" "$tree/"
 cp "$root/apps/hx-agent/Cargo.toml" "$tree/apps/hx-agent/"
 cp "$root/apps/hx-agent/src/privd/update/keys.rs" "$tree/apps/hx-agent/src/privd/update/"
@@ -30,6 +30,11 @@ cp "$tmp/k-rel-next/key.pub" "$tree/apps/hx-agent/release-keys/next.pub"
 sed -e "s|^KEY_CURRENT=.*|KEY_CURRENT='$(line rel-current)'|" \
     -e "s|^KEY_NEXT=.*|KEY_NEXT='$(line rel-next)'|" \
     "$root/installer/install.sh" >"$tree/installer/install.sh"
+
+# check 9 (the Drive OAuth client) reads these; FAKE values (release/tests/drive-client.sh covers it)
+HX_DRIVE_CLIENT_ID=fake-test-client-id.apps.invalid
+HX_DRIVE_CLIENT_SECRET=FAKE-TEST-SECRET-not-real
+export HX_DRIVE_CLIENT_ID HX_DRIVE_CLIENT_SECRET
 
 fails=0
 # expect <name> <exit status> <stderr must contain, or ''> [gate args...]
