@@ -13,7 +13,7 @@
 # which also accepts whitespace and either key order; this script is stricter on purpose).
 #
 # A REAL release (`write`, `check --real`, gate check 9) also refuses the fake values of test
-# releases (a client_id ending in `.apps.invalid`, a secret containing "fake" in any case) and
+# releases (a client_id ending in `.apps.invalid`, a secret starting with `FAKE-TEST-SECRET`) and
 # requires client_id to look like a Google OAuth client id,
 # `<digits>-<lowercase letters and digits>.apps.googleusercontent.com`. Test releases
 # (release/make-test-release.sh) carry a fake file and use plain `check`.
@@ -48,7 +48,7 @@ valid_value() {
 # The extra rules of a real release for one id and secret. Prints the rule that fails (no value).
 real_rules() { # <id> <secret>
     case $1 in *.apps.invalid) echo "client_id is a fake test value (.apps.invalid)"; return 1 ;; esac
-    if printf '%s\n' "$2" | grep -qi fake; then echo "client_secret is a fake test value"; return 1; fi
+    case $2 in FAKE-TEST-SECRET*) echo "client_secret is a fake test value"; return 1 ;; esac
     if ! printf '%s\n' "$1" | grep -Eq '^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$'; then
         echo "client_id is not <digits>-<letters and digits>.apps.googleusercontent.com"
         return 1

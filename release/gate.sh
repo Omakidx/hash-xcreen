@@ -185,13 +185,18 @@ else
 fi
 
 # ---- 9b. every workflow handles the OAuth client through env only, and never traces the shell ----
-# Over $wf and EVERY file of .github/workflows (comments ignored):
-#   * no shell tracing: `set -x` / `set -o xtrace`, `sh -x`, `bash -eux` and the like, or a `shell:`
-#     line with -x (lines of `shellcheck` are not shell invocations);
+# Over $wf and EVERY file of .github/workflows (whole-line comments ignored):
+#   * no shell tracing: `set`, `sh`, `bash` or `dash` followed by any run of option groups that
+#     contains an option cluster with x (`-x`, `-xe`, `-euxo`, `-eu -x`, `-o pipefail -o xtrace`)
+#     or `-o xtrace`, or a `shell:` line with -x. The `-s sh` / `--shell=sh` argument of shellcheck
+#     is removed before matching, so that `shellcheck -s sh -x` passes and `set -x; shellcheck a`
+#     does not;
 #   * `vars` is matched case-insensitively; `vars[...]` and `toJSON(vars` (which would put every
-#     variable into text) are refused anywhere;
-#   * `vars.HX_DRIVE_CLIENT_*` is accepted only as an entry of a STEP's `env:` block (an `env:` at
-#     eight spaces, its entries at ten), never at job or workflow level and never in shell text.
+#     variable into text) are refused anywhere, and so is an `env.HX_DRIVE_CLIENT_*` expression;
+#   * `vars.HX_DRIVE_CLIENT_*` is accepted only as an entry of the `env:` block of a STEP, found by
+#     tracking the real structure (`steps:`, then a `- ` list item, then its `env:` key, then
+#     entries one level deeper): never at job or workflow level, whatever the indentation, and never
+#     in shell text.
 dcfiles=''
 [ -f "$wf" ] && dcfiles=$wf
 for f in "$root"/.github/workflows/*.yml "$root"/.github/workflows/*.yaml; do
@@ -199,31 +204,48 @@ for f in "$root"/.github/workflows/*.yml "$root"/.github/workflows/*.yaml; do
     [ "$f" = "$wf" ] && continue
     dcfiles="$dcfiles $f"
 done
+trace_re='(^|[[:space:];&|(])(set|sh|bash|dash)(( +[-+][a-zA-Z]+)|( +-o +[a-z]+))* +(-[a-zA-Z]*x[a-zA-Z]*|-o +xtrace)([[:space:];&|)]|$)|shell:.*[[:space:]]-[a-zA-Z]*x'
 for f in $dcfiles; do
     n=$(basename "$f")
-    code=$(grep -v '^[[:space:]]*#' "$f" | grep -v 'shellcheck' || true)
-    if printf '%s\n' "$code" | grep -Eq '(^|[[:space:];&|(])(set +-[a-zA-Z]*x|set +-o +xtrace|(sh|bash|dash) +-[a-zA-Z]*x|(sh|bash|dash) +-o +xtrace)([[:space:];&|)]|$)|shell:.*[[:space:]]-[a-zA-Z]*x'; then
+    code=$(grep -v '^[[:space:]]*#' "$f" | sed -E 's/(^|[[:space:]])(-s|--shell)[ =]+(sh|bash|dash)([[:space:]]|$)/\1\4/g' || true)
+    if printf '%s\n' "$code" | grep -Eq "$trace_re"; then
         bad "$n turns on shell tracing (-x or xtrace): the OAuth client could be echoed"
     else
         good "$n has no shell tracing"
     fi
-    if printf '%s\n' "$code" | grep -Eiq 'vars[[:space:]]*\[|tojson[[:space:]]*\([[:space:]]*vars'; then
-        bad "$n reads the repository variables as a whole (vars[...] or toJSON(vars)): the OAuth client could be put into text"
+    if printf '%s\n' "$code" | grep -Eiq 'vars[[:space:]]*\[|tojson[[:space:]]*\([[:space:]]*vars|\$\{\{[^}]*env\.hx_drive_client'; then
+        bad "$n reads the repository variables as a whole (vars[...] or toJSON(vars)) or an env.HX_DRIVE_CLIENT_* expression: the OAuth client could be put into text"
     else
         good "$n does not dump the repository variables"
     fi
     stray=$(grep -v '^[[:space:]]*#' "$f" | awk '
-        { line = $0; match(line, /^ */); ind = RLENGTH }
-        line ~ /^[[:space:]]*$/ { next }
-        tolower(line) ~ /vars\.hx_drive_client/ {
-            ok = (line ~ /^          HX_DRIVE_CLIENT_(ID|SECRET): *\$\{\{ *vars\.HX_DRIVE_CLIENT_(ID|SECRET) *\}\} *$/ && parent ~ /^        env: *$/)
-            if (!ok) print line
-            next
+        /^[[:space:]]*$/ { next }
+        {
+            line = $0; match(line, /^ */); ind = RLENGTH
+            isitem = (line ~ /^ *- /)
+            # leaving the steps block: a key at or above the indentation of `steps:` (a list at the
+            # same indentation as the key still belongs to it)
+            if (insteps && (ind < stepsind || (ind == stepsind && !isitem))) { insteps = 0; itemind = -1; envind = -1 }
+            if (line ~ /^ *(- +)?steps: *$/) { insteps = 1; stepsind = ind; if (line ~ /^ *- /) stepsind = ind + 2; itemind = -1; envind = -1; next }
+            if (insteps && isitem && (itemind < 0 || ind <= itemind)) {
+                if (itemind < 0) itemind = ind
+                if (ind == itemind) {
+                    envind = -1
+                    # `- env:` as the first key of the step
+                    if (line ~ /^ *- +env: *$/) envind = itemind + 2
+                }
+            }
+            if (envind >= 0 && ind <= envind && !(line ~ /^ *(- +)?env: *$/)) envind = -1
+            if (insteps && itemind >= 0 && ind == itemind + 2 && line ~ /^ *env: *$/) envind = ind
+            if (tolower(line) ~ /vars\.hx_drive_client/) {
+                ok = (insteps && envind >= 0 && ind == envind + 2 && tolower(line) ~ /^ *hx_drive_client_(id|secret): *\$\{\{ *vars\.hx_drive_client_(id|secret) *\}\} *$/)
+                if (!ok) print line
+            }
         }
-        ind < 10 { parent = line }
+        BEGIN { insteps = 0; itemind = -1; envind = -1; stepsind = 0 }
     ')
     if [ -n "$stray" ]; then
-        bad "$n uses vars.HX_DRIVE_CLIENT_* outside an env: entry of a step (never at job or workflow level, never in shell text, whatever the case)"
+        bad "$n uses vars.HX_DRIVE_CLIENT_* outside the env: block of a step (never at job or workflow level, never in shell text, whatever the case or indentation)"
     else
         good "$n passes vars.HX_DRIVE_CLIENT_* through step env only"
     fi

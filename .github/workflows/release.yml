@@ -518,6 +518,9 @@ jobs:
             cp "$d/hx-session.deb" "sessions/$n/"
             cp "$d/hx-session.deb" "debs/hx-session_${n}_${VERSION}.deb"
           done
+          # The file must pass the rules of a real release (shape of a Google client id, no fake
+          # value) right before it is shipped; nothing is printed but the rule that fails.
+          sh release/drive-client.sh check --real drive-client.json
           sh release/assemble.sh --version "$VERSION" --bin-dir in/agent --session-dir sessions \
             --out dist --source-date-epoch "$SDE" --drive-client drive-client.json
           cp installer/install.sh dist/install.sh

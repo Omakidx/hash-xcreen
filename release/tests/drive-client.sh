@@ -72,8 +72,9 @@ long=1-$(printf 'a%.0s' $(seq 1 227))$suffix
 expect "256 bytes pass" 0 '' with_env "$long" "$SECRET" sh "$dc" write "$tmp/long.json"
 # the rules of a real release
 expect "write refuses a .apps.invalid id" 2 'fake test value' with_env "$FAKE_ID" "$SECRET" sh "$dc" write "$tmp/x.json"
-expect "write refuses a secret containing FAKE" 2 'fake test value' with_env "$ID" "$FAKE_SECRET" sh "$dc" write "$tmp/x.json"
-expect "write refuses a secret containing fake in any case" 2 'fake test value' with_env "$ID" "xFaKex" sh "$dc" write "$tmp/x.json"
+expect "write refuses the fake secret of a test release" 2 'fake test value' with_env "$ID" "$FAKE_SECRET" sh "$dc" write "$tmp/x.json"
+expect "write refuses a secret that starts with the fake marker" 2 'fake test value' with_env "$ID" "FAKE-TEST-SECRET-anything" sh "$dc" write "$tmp/x.json"
+expect "write accepts a real secret that merely contains fake" 0 '' with_env "$ID" "GOCSPX-fakery-Fake-fAKE" sh "$dc" write "$tmp/fakery.json"
 expect "write refuses an id that is not a Google client id" 2 'googleusercontent' with_env "client-id" "$SECRET" sh "$dc" write "$tmp/x.json"
 expect "write refuses an uppercase id" 2 'googleusercontent' with_env "1234-ABC.apps.googleusercontent.com" "$SECRET" sh "$dc" write "$tmp/x.json"
 expect "write refuses a bare domain" 2 'googleusercontent' with_env "abc.apps.googleusercontent.com" "$SECRET" sh "$dc" write "$tmp/x.json"
@@ -191,7 +192,7 @@ expect "gate: the variables provision it" 0 'provisioned and valid' with_env "$I
 expect "gate: a quote in a variable blocks" 1 'not provisioned' with_env 'a"b' "$SECRET" gate
 expect "gate: only the secret unset blocks" 1 'HX_DRIVE_CLIENT_SECRET is not set' with_env "$ID" '' gate
 expect "gate: fake variables block a real release" 1 'fake test value' with_env "$FAKE_ID" "$FAKE_SECRET" gate
-expect "gate: a secret containing FAKE blocks" 1 'fake test value' with_env "$ID" "$FAKE_SECRET" gate
+expect "gate: the fake secret blocks" 1 'fake test value' with_env "$ID" "$FAKE_SECRET" gate
 expect "gate: an id of the wrong shape blocks" 1 'googleusercontent' with_env "client-id" "$SECRET" gate
 expect "gate: a fake file given blocks" 1 'fake test value' gate --drive-client "$tmp/fake.json"
 # no run prints the values
@@ -207,7 +208,7 @@ sed -e 's|^          set -eu$|          set -eux|' "$tmp/release.yml.orig" >"$wf
 expect "gate 9b: set -x in the workflow blocks" 1 'shell tracing' gate --dry-run
 cp "$tmp/release.yml.orig" "$wfok"
 sed -e 's|^        run: sh release/drive-client.sh write drive-client.json$|        run: echo ${{ vars.HX_DRIVE_CLIENT_ID }} >x|' "$tmp/release.yml.orig" >"$wfok"
-expect "gate 9b: an interpolated variable blocks" 1 'outside an env: entry' gate --dry-run
+expect "gate 9b: an interpolated variable blocks" 1 'outside the env: block' gate --dry-run
 cp "$tmp/release.yml.orig" "$wfok"
 # every bypass the review found
 bypass() { # <name> <needle in the gate's output> <awk/sed program text producing the workflow on stdout>
@@ -218,21 +219,42 @@ bypass() { # <name> <needle in the gate's output> <awk/sed program text producin
     cp "$tmp/release.yml.orig" "$wfok"
 }
 orig="$tmp/release.yml.orig"
-bypass "uppercase VARS in shell text" 'outside an env: entry' sed -e 's|^        run: sh release/drive-client.sh write drive-client.json$|        run: echo ${{ VARS.HX_DRIVE_CLIENT_ID }} >x|' "$orig"
+bypass "uppercase VARS in shell text" 'outside the env: block' sed -e 's|^        run: sh release/drive-client.sh write drive-client.json$|        run: echo ${{ VARS.HX_DRIVE_CLIENT_ID }} >x|' "$orig"
 bypass "vars[...] indexing" 'repository variables as a whole' sed -e "s|^        run: sh release/drive-client.sh write drive-client.json$|        run: echo \${{ vars['HX_DRIVE_CLIENT_ID'] }} >x|" "$orig"
 bypass "toJSON(vars)" 'repository variables as a whole' sed -e 's|^        run: sh release/drive-client.sh write drive-client.json$|        run: echo ${{ toJSON(vars) }} >x|' "$orig"
 bypass "a TOJSON(VARS) in any case" 'repository variables as a whole' sed -e 's|^        run: sh release/drive-client.sh write drive-client.json$|        run: echo ${{ TOJSON( VARS ) }} >x|' "$orig"
-bypass "the entry at job level" 'outside an env: entry' awk '
+bypass "the entry at job level" 'outside the env: block' awk '
     /^    runs-on: ubuntu-24.04$/ && !done { print; print "    env:"; print "      HX_DRIVE_CLIENT_ID: ${{ vars.HX_DRIVE_CLIENT_ID }}"; done = 1; next }
     { print }' "$orig"
-bypass "the entry at workflow level" 'outside an env: entry' awk '
+bypass "the entry at workflow level" 'outside the env: block' awk '
     /^env:$/ && !done { print; print "  HX_DRIVE_CLIENT_ID: ${{ vars.HX_DRIVE_CLIENT_ID }}"; done = 1; next }
     { print }' "$orig"
-bypass "the entry under another key than env" 'outside an env: entry' sed -e 's|^        env:$|        with:|' "$orig"
+bypass "the entry under another key than env" 'outside the env: block' sed -e 's|^        env:$|        with:|' "$orig"
 bypass "shell: with -x" 'shell tracing' sed -e 's|^        run: sh release/drive-client.sh write drive-client.json$|        shell: bash -x {0}\n        run: sh release/drive-client.sh write drive-client.json|' "$orig"
 bypass "sh -x" 'shell tracing' sed -e 's|^        run: sh release/drive-client.sh write drive-client.json$|        run: sh -x release/drive-client.sh write drive-client.json|' "$orig"
 bypass "bash -eux" 'shell tracing' sed -e 's|^        run: sh release/drive-client.sh write drive-client.json$|        run: bash -eux release/drive-client.sh write drive-client.json|' "$orig"
 bypass "set -o xtrace" 'shell tracing' sed -e 's|^          set -eu$|          set -o xtrace|' "$orig"
+for line in 'set -xe' 'set -euxo pipefail' 'set -eu -x' 'bash -xe a.sh' 'set -o pipefail -o xtrace' 'sh -ex a.sh' 'set +e -x'; do
+    bypass "tracing: $line" 'shell tracing' sed -e "s|^          set -eu\$|          $line|" "$orig"
+done
+bypass "set -x before shellcheck on one line" 'shell tracing' sed -e 's|^        run: sh release/drive-client.sh write drive-client.json$|        run: set -x; shellcheck a.sh|' "$orig"
+bypass "toJSON(vars) with a shellcheck comment" 'repository variables as a whole' sed -e 's|^        run: sh release/drive-client.sh write drive-client.json$|        run: echo ${{ toJSON(vars) }} # shellcheck|' "$orig"
+bypass "env.HX_DRIVE_CLIENT_ID expression" 'repository variables as a whole' sed -e 's|^        run: sh release/drive-client.sh write drive-client.json$|        run: echo ${{ env.HX_DRIVE_CLIENT_ID }} >x|' "$orig"
+bypass "env.HX_DRIVE_CLIENT_SECRET in any case" 'repository variables as a whole' sed -e 's|^        run: sh release/drive-client.sh write drive-client.json$|        run: echo ${{ ENV.hx_drive_client_secret }} >x|' "$orig"
+# a workflow with four-space indentation: a job-level env is refused, a step-level one is accepted,
+# and shellcheck -s sh -x is not tracing
+other="$tree/.github/workflows/other.yml"
+printf 'jobs:\n    a:\n        runs-on: x\n        env:\n            HX_DRIVE_CLIENT_ID: ${{ vars.HX_DRIVE_CLIENT_ID }}\n        steps:\n            - run: echo hi\n' >"$other"
+expect "gate 9b: a job-level env in a 4-space workflow" 1 'other.yml uses vars.HX_DRIVE_CLIENT' gate --dry-run
+printf 'jobs:\n    a:\n        runs-on: x\n        steps:\n            - name: n\n              env:\n                HX_DRIVE_CLIENT_ID: ${{ vars.HX_DRIVE_CLIENT_ID }}\n              run: sh release/drive-client.sh check x\n            - run: shellcheck -s sh -x --severity=warning a.sh\n' >"$other"
+expect "gate 9b: a step-level env in a 4-space workflow, shellcheck -s sh -x" 0 '' gate --dry-run
+printf 'jobs:\n  a:\n    runs-on: x\n    steps:\n    - name: n\n      env:\n        HX_DRIVE_CLIENT_ID: ${{ vars.HX_DRIVE_CLIENT_ID }}\n      run: echo\n    - env:\n        HX_DRIVE_CLIENT_SECRET: ${{ vars.HX_DRIVE_CLIENT_SECRET }}\n      run: echo\n' >"$other"
+expect "gate 9b: steps listed at the indentation of the key, and - env:" 0 '' gate --dry-run
+printf 'jobs:\n  a:\n    runs-on: x\n    steps:\n      - run: echo\n    env:\n      HX_DRIVE_CLIENT_ID: ${{ vars.HX_DRIVE_CLIENT_ID }}\n' >"$other"
+expect "gate 9b: a job env placed after the steps" 1 'other.yml uses vars.HX_DRIVE_CLIENT' gate --dry-run
+printf 'jobs:\n  a:\n    runs-on: x\n    steps:\n      - run: shellcheck -s sh -x a.sh; set -x\n' >"$other"
+expect "gate 9b: set -x after shellcheck on a line" 1 'other.yml turns on shell tracing' gate --dry-run
+rm -f "$other"
 # another workflow file is scanned too
 mkdir -p "$tree/.github/workflows"
 printf 'jobs:\n  a:\n    runs-on: x\n    steps:\n      - run: |\n          set -x\n          echo hi\n' >"$tree/.github/workflows/other.yml"
