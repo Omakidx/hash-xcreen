@@ -18,8 +18,8 @@ use super::{
     MAX_ERROR_MESSAGE_LEN, MAX_LAST_JOBS, MAX_LIST_BACKUPS, MAX_PASSWORD_BYTES,
     MAX_PROGRESS_STEP_LEN, MAX_REMOVE_KEY_IDS, MAX_SECRET_BYTES, MAX_SECRET_SLOTS,
     MAX_SOFTWARE_LEN, MAX_UNINSTALL_ITEMS, MAX_UNINSTALL_TEXT_LEN, MAX_WATCH_S, RECOVERY_BOX_LEN,
-    RUSTIC_KEY_ID_LEN, SEALED_OVERHEAD, SEALED_RECOVERY_KEY_LEN, SNAPSHOT_ID_LEN, Side,
-    UPLOAD_NONCE_LEN, X25519_KEY_LEN,
+    RUSTIC_KEY_ID_LEN, SEALED_OVERHEAD, SEALED_RECOVERY_ACK_LEN, SEALED_RECOVERY_KEY_LEN,
+    SNAPSHOT_ID_LEN, Side, UPLOAD_NONCE_LEN, X25519_KEY_LEN,
 };
 use crate::error::FrameError;
 use crate::secret::Secret;
@@ -112,8 +112,8 @@ fn validate_response(r: &pb::Response) -> Check {
             Ok(())
         }
         Some(R::BeginSecretUpload(r)) => require(
-            r.upload_nonce.len() == UPLOAD_NONCE_LEN,
-            "begin_secret_upload.upload_nonce",
+            r.upload_nonce.len() == UPLOAD_NONCE_LEN && r.server_time_unix != 0,
+            "begin_secret_upload",
         ),
         Some(R::GenerateRecoveryKey(r)) => {
             require(r.job_id.len() == JOB_ID_LEN, "generate_recovery_key.job_id")?;
@@ -257,6 +257,7 @@ fn desktop_id(cmd: &Command) -> Option<&str> {
         Command::SetBackupCredentials(r) => &r.desktop_id,
         Command::GenerateRecoveryKey(r) => &r.desktop_id,
         Command::GetRecoveryKeyBox(r) => &r.desktop_id,
+        Command::ConfirmRecoveryKey(r) => &r.desktop_id,
         Command::BackupRun(r) => &r.desktop_id,
         Command::BackupCancel(r) => &r.desktop_id,
         Command::BackupStatus(r) => &r.desktop_id,
@@ -344,9 +345,19 @@ fn validate_arguments(cmd: &Command) -> Check {
         }
         // The nonce for RECOVERY_KEY is added with 2C (docs/ipc.md section 6.14).
         Command::BeginSecretUpload(r) => require(
-            SecretKind::try_from(r.kind) == Ok(SecretKind::DriveToken),
+            matches!(
+                SecretKind::try_from(r.kind),
+                Ok(SecretKind::DriveToken | SecretKind::RecoveryAck)
+            ),
             "begin_secret_upload.kind",
         ),
+        Command::ConfirmRecoveryKey(r) => {
+            require(r.job_id.len() == JOB_ID_LEN, "confirm_recovery_key.job_id")?;
+            require(
+                r.rustic_key_id.len() == RUSTIC_KEY_ID_LEN,
+                "confirm_recovery_key.rustic_key_id",
+            )
+        }
         Command::GenerateRecoveryKey(r) => {
             require(
                 r.recipient_public_key
@@ -486,6 +497,8 @@ fn expected_slots(cmd: &Command) -> (&'static [SecretKind], usize) {
         // One slot, sealed or (Admin only, decided by privd) plain; the withdrawn BACKUP_KEY has
         // no command, and RECOVERY_KEY none before 2C.
         Command::SetBackupCredentials(_) => (&[SecretKind::DriveToken], 1),
+        // The owner's acknowledgement: one sealed RECOVERY_ACK (decision 46).
+        Command::ConfirmRecoveryKey(_) => (&[SecretKind::RecoveryAck], 1),
         _ => (&[], 0),
     }
 }
@@ -545,6 +558,10 @@ fn validate_slot(s: &pb::SecretSlot) -> Check {
         // The recovery key has a fixed format (30 characters), so its box has one length.
         (SecretKind::RecoveryKey, true) => {
             require(len == SEALED_RECOVERY_KEY_LEN, "secret_slots.length")?
+        }
+        // The acknowledgement's value is a 32-byte key id: one length again. Sealed only.
+        (SecretKind::RecoveryAck, true) => {
+            require(len == SEALED_RECOVERY_ACK_LEN, "secret_slots.length")?
         }
         // CurrentPassword and MacInput are plain only; RECOVERY_KEY is sealed only; BACKUP_KEY
         // was withdrawn in v0.5 and is refused in both forms.

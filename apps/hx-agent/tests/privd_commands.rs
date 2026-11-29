@@ -1337,6 +1337,7 @@ async fn reserved_and_unavailable_commands_answer_unimplemented() {
             desktop_id: "main".into(),
         }),
         Command::GetRecoveryKeyBox(Default::default()),
+        Command::ConfirmRecoveryKey(Default::default()),
         Command::GetRecipientKey(Default::default()),
         // CheckUpdate, ApplyUpdate and RollbackUpdate are implemented (privd_update_*.rs).
     ] {

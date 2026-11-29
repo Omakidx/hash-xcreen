@@ -71,6 +71,8 @@ pub const MAX_REMOVE_KEY_IDS: usize = 4;
 pub const RECOVERY_BOX_LEN: usize = 78;
 /// Length of a sealed `RECOVERY_KEY` upload: `enc` 32, `not_after` 8, the 30-character key, tag 16.
 pub const SEALED_RECOVERY_KEY_LEN: usize = 86;
+/// Length of a sealed `RECOVERY_ACK` upload: `enc` 32, `not_after` 8, the 32-byte key id, tag 16.
+pub const SEALED_RECOVERY_ACK_LEN: usize = 88;
 
 /// Maximum length of `Hello.software`.
 pub const MAX_SOFTWARE_LEN: usize = 64;

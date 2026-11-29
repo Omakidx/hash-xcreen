@@ -14,13 +14,18 @@ fn desktop_id() -> impl Strategy<Value = String> {
 }
 
 fn kind() -> impl Strategy<Value = SealedKind> {
-    prop_oneof![Just(SealedKind::DriveToken), Just(SealedKind::RecoveryKey)]
+    prop_oneof![
+        Just(SealedKind::DriveToken),
+        Just(SealedKind::RecoveryKey),
+        Just(SealedKind::RecoveryAck)
+    ]
 }
 
 fn other_kind(k: SealedKind) -> SealedKind {
     match k {
         SealedKind::DriveToken => SealedKind::RecoveryKey,
-        SealedKind::RecoveryKey => SealedKind::DriveToken,
+        SealedKind::RecoveryKey => SealedKind::RecoveryAck,
+        SealedKind::RecoveryAck => SealedKind::DriveToken,
     }
 }
 

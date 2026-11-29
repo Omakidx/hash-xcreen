@@ -127,6 +127,7 @@ pub fn command_info(cmd: &Command) -> CommandInfo {
         Command::RestoreConfirm(_) => info("RestoreConfirm", A, true, None),
         Command::GenerateRecoveryKey(_) => info("GenerateRecoveryKey", A, true, S60),
         Command::GetRecoveryKeyBox(_) => info("GetRecoveryKeyBox", R, true, S10),
+        Command::ConfirmRecoveryKey(_) => info("ConfirmRecoveryKey", A, true, S10),
         Command::DiscardRestore(_) => info("DiscardRestore", A, false, M2),
         Command::SetClientPresence(_) => info("SetClientPresence", A, false, S10),
     }

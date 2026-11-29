@@ -102,6 +102,9 @@ pub enum SealedKind {
     DriveToken,
     /// The user's recovery key (`SECRET_KIND_RECOVERY_KEY`, 6).
     RecoveryKey,
+    /// The owner's acknowledgement of a recovery key (`SECRET_KIND_RECOVERY_ACK`, 7); the value
+    /// is the 32-byte rustic key id.
+    RecoveryAck,
 }
 
 impl SealedKind {
@@ -110,6 +113,7 @@ impl SealedKind {
         match self {
             Self::DriveToken => 4,
             Self::RecoveryKey => 6,
+            Self::RecoveryAck => 7,
         }
     }
 
@@ -118,6 +122,7 @@ impl SealedKind {
         match v {
             4 => Some(Self::DriveToken),
             6 => Some(Self::RecoveryKey),
+            7 => Some(Self::RecoveryAck),
             _ => None,
         }
     }

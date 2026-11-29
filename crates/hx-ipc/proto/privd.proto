@@ -85,6 +85,8 @@ enum ErrorDetail {
   // keys.json says a repository exists and a job found none; an Administrator moves keys.json
   // aside and generates a key again.
   ERROR_DETAIL_NO_REPOSITORY = 23;
+  // BackupCancel from Gateway while a GenerateRecoveryKey job (INIT or KEYS) is active.
+  ERROR_DETAIL_KEY_JOB = 24;
 }
 
 message Error {
@@ -128,6 +130,9 @@ enum SecretKind {
   SECRET_KIND_BACKUP_KEY = 5;
   // Phase 2 (decision 43): sealed only, never plain. Accepted by no command before 2C.
   SECRET_KIND_RECOVERY_KEY = 6;
+  // Phase 2 (decision 46): sealed only; the owner's acknowledgement of a recovery key, accepted by
+  // ConfirmRecoveryKey only. The sealed value is the 32-byte rustic key id.
+  SECRET_KIND_RECOVERY_ACK = 7;
 }
 
 // Declares one kind-2 secret frame that follows the Request (section 5.2).
@@ -504,6 +509,16 @@ message GenerateRecoveryKeyRequest {
   optional bool adopt_existing = 4;
 }
 
+// W5c-4 (docs/ipc.md 6.14), reserved until then. Secret slot 0 is a sealed RECOVERY_ACK whose
+// plaintext is rustic_key_id. Both roles.
+message ConfirmRecoveryKeyRequest {
+  string desktop_id = 1;
+  // 16 bytes: the job GenerateRecoveryKey returned.
+  bytes job_id = 2;
+  // 32 bytes: the rustic key id of the key the user re-typed.
+  bytes rustic_key_id = 3;
+}
+
 // W5c-4 (docs/ipc.md 6.14), reserved until then. Class R: the answer is ciphertext.
 message GetRecoveryKeyBoxRequest {
   string desktop_id = 1;
@@ -642,6 +657,7 @@ message Request {
     DiscardRestoreRequest discard_restore = 72;
     SetClientPresenceRequest set_client_presence = 73;
     GetRecoveryKeyBoxRequest get_recovery_key_box = 74;
+    ConfirmRecoveryKeyRequest confirm_recovery_key = 75;
   }
 }
 
@@ -969,7 +985,11 @@ message BeginSecretUploadResult {
   bytes upload_nonce = 1;
   // Seconds the nonce stays valid (600).
   uint32 expires_in_s = 2;
+  // privd's clock: clients derive not_after from it, never from their own (docs/ipc.md 5.2).
+  uint64 server_time_unix = 3;
 }
+
+message ConfirmRecoveryKeyResult {}
 
 message SetBackupCredentialsResult {
   // A credential existed and was replaced.
@@ -1289,6 +1309,7 @@ message Response {
     SetBackupCredentialsResult set_backup_credentials = 65;
     GenerateRecoveryKeyResult generate_recovery_key = 71;
     GetRecoveryKeyBoxResult get_recovery_key_box = 74;
+    ConfirmRecoveryKeyResult confirm_recovery_key = 75;
     BackupRunResult backup_run = 60;
     BackupCancelResult backup_cancel = 61;
     BackupStatusResult backup_status = 62;

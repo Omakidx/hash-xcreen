@@ -334,4 +334,21 @@ fn sizes_and_ids_are_checked() {
     );
     assert_eq!(SealedKind::from_u8(5), None);
     assert_eq!(SealedKind::from_u8(6), Some(SealedKind::RecoveryKey));
+    assert_eq!(SealedKind::from_u8(7), Some(SealedKind::RecoveryAck));
+    assert_eq!(SealedKind::from_u8(8), None);
+    // An acknowledgement box does not open as a drive token, nor the reverse (the kind is in the aad).
+    let (o, op, r, rp) = keys();
+    let ack = seal_secret(
+        &o,
+        &rp,
+        DESKTOP,
+        SealedKind::RecoveryAck,
+        &NONCE,
+        9,
+        &[3; 32],
+    )
+    .unwrap();
+    assert_eq!(ack.len(), 88);
+    assert!(open_secret(&r, &op, DESKTOP, SealedKind::RecoveryAck, &NONCE, &ack, 0).is_ok());
+    assert!(open_secret(&r, &op, DESKTOP, SealedKind::DriveToken, &NONCE, &ack, 0).is_err());
 }
