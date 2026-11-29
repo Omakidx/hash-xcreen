@@ -95,7 +95,11 @@ fn connect_within(path: &Path, within: Duration) -> Result<UnixStream, SealError
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(Errno::NOENT | Errno::NOTDIR) => return Err(SealError::NotInstalled),
+            // No socket file, or one left over with nobody listening (the socket unit is always
+            // enabled, so a refusal means it is not running): the units are not set up.
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::CONNREFUSED) => {
+                return Err(SealError::NotInstalled);
+            }
             Err(_) => return unavailable("cannot connect"),
         }
     }
@@ -131,7 +135,9 @@ pub fn seal_blocking(
         return unavailable("it did not take the request");
     }
     // Read to EOF, at most MAX_ANSWER bytes: one more byte than the cap proves it is too long.
-    let mut answer = Zeroizing::new(Vec::with_capacity(1024));
+    // Allocated once at the maximum (the reads below never let it grow past `MAX_ANSWER`), so a
+    // reallocation never leaves a copy of an echoed plaintext behind unwiped.
+    let mut answer = Zeroizing::new(Vec::with_capacity(MAX_ANSWER + 1024));
     let mut chunk = Zeroizing::new([0u8; 1024]);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -187,7 +193,14 @@ pub fn validate_answer(answer: &[u8], forbidden: &[&[u8]]) -> Result<(), &'stati
     if contains_any(answer, forbidden) {
         return Err("the answer contains the plaintext");
     }
-    let text = answer.strip_suffix(b"\n").unwrap_or(answer);
+    // Base64 text may be wrapped and newline-terminated: CR and LF are ignored wherever they are,
+    // and spaces or tabs around it. Spaces inside are not (a message of plain words would pass).
+    let candidate: Vec<u8> = answer
+        .iter()
+        .copied()
+        .filter(|b| !matches!(b, b'\r' | b'\n'))
+        .collect();
+    let text = candidate.trim_ascii();
     if let Some(decoded) = base64_decode(text) {
         let decoded = Zeroizing::new(decoded);
         // The decoding is judged like a binary answer, and may not hold the plaintext either.
@@ -350,6 +363,37 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_and_newline_terminated_base64_is_accepted_but_spaced_words_are_not() {
+        let bin = binary(300);
+        let flat = b64(&bin);
+        // Wrapped at 64 columns with LF, then with CRLF, with a trailing newline, and with
+        // spaces or tabs around it.
+        for eol in [&b"\n"[..], b"\r\n"] {
+            let mut wrapped = Vec::new();
+            for line in flat.chunks(64) {
+                wrapped.extend_from_slice(line);
+                wrapped.extend_from_slice(eol);
+            }
+            assert_eq!(validate_answer(&wrapped, &[b"x1"]), Ok(()), "{eol:?}");
+        }
+        let mut padded = b"  \t".to_vec();
+        padded.extend_from_slice(&flat);
+        padded.extend_from_slice(b" \n");
+        assert_eq!(validate_answer(&padded, &[b"x1"]), Ok(()));
+        // Plain words with spaces would be base64 if the spaces were ignored: they are not.
+        let words = b"no usable key could be found on this machine and nothing else could be done about it either way".as_slice();
+        assert!(validate_answer(words, &[]).is_err());
+        assert!(validate_answer(&[words, b"\n"].concat(), &[]).is_err());
+        // The plaintext inside wrapped base64 is still found.
+        let secret = b"1//0gSECRET-refresh-token-value";
+        let mut b = binary(200);
+        b[40..40 + secret.len()].copy_from_slice(secret);
+        let flat = b64(&b);
+        let wrapped: Vec<u8> = flat.chunks(60).flat_map(|c| [c, b"\n"].concat()).collect();
+        assert!(validate_answer(&wrapped, &[secret]).is_err());
+    }
+
+    #[test]
     fn an_answer_that_holds_the_plaintext_is_refused_in_every_form() {
         let secret = b"1//0gSECRET-refresh-token-value";
         let mut bin = binary(150);
@@ -398,6 +442,14 @@ mod tests {
         }
     }
 
+    /// Generous limits for the paths that must succeed (the host is often loaded).
+    fn patient() -> Limits {
+        Limits {
+            connect: Duration::from_secs(5),
+            answer: Duration::from_secs(5),
+        }
+    }
+
     const PLAIN: &[u8] = br#"{"refresh_token": "1//0gSECRET-refresh-token"}"#;
     const VALUE: Range<usize> = 19..44;
 
@@ -408,7 +460,7 @@ mod tests {
             assert_eq!(got, PLAIN);
             s.write_all(&binary(180)).unwrap();
         });
-        let out = seal_blocking(&p, PLAIN, VALUE, quick()).unwrap();
+        let out = seal_blocking(&p, PLAIN, VALUE, patient()).unwrap();
         assert_eq!(&out[..], &binary(180)[..]);
     }
 
@@ -478,13 +530,13 @@ mod tests {
             seal_blocking(&d.path().join("none.sock"), PLAIN, VALUE, quick()),
             Err(SealError::NotInstalled)
         );
-        // A socket file nobody listens on.
+        // A socket file nobody listens on: the socket unit is not running, the same answer.
         let p = d.path().join("dead.sock");
         drop(UnixListener::bind(&p).unwrap());
-        assert!(matches!(
+        assert_eq!(
             seal_blocking(&p, PLAIN, VALUE, quick()),
-            Err(SealError::Unavailable(_))
-        ));
+            Err(SealError::NotInstalled)
+        );
         // Out-of-bounds input never reaches a socket.
         assert!(seal_blocking(&p, &[], 0..0, quick()).is_err());
         assert!(seal_blocking(&p, &vec![b'a'; MAX_PLAINTEXT + 1], 0..1, quick()).is_err());
@@ -498,7 +550,7 @@ mod tests {
             s.write_all(&binary(100)).unwrap();
         });
         let plain = Zeroizing::new(PLAIN.to_vec());
-        let out = seal(p, plain, VALUE, quick()).await.unwrap();
+        let out = seal(p, plain, VALUE, patient()).await.unwrap();
         assert_eq!(out.len(), 100);
     }
 }

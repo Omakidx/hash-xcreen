@@ -166,6 +166,9 @@ pub struct Daemon<T: Transport + Clone + 'static> {
     pub(crate) recipient: Recipient,
     /// The outstanding upload nonces of sealed secrets (`BeginSecretUpload`, ipc.md 5.2, 6.14).
     pub(crate) nonces: NonceStore,
+    /// Test hook: make the directory sync after the credential's rename fail
+    /// (`Daemon::set_dir_sync_fault`; always false in production).
+    dir_sync_fault: std::sync::atomic::AtomicBool,
     pub(crate) locks: Locks,
     pub(crate) catalog: Catalog,
     conns: Arc<ConnCounter>,
@@ -266,6 +269,7 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
             pepper,
             recipient,
             nonces: NonceStore::new(Arc::new(SystemMono::new())),
+            dir_sync_fault: std::sync::atomic::AtomicBool::new(false),
             locks: Locks::new(),
             catalog,
             conns: Arc::new(ConnCounter::default()),
@@ -711,6 +715,18 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
                 error_response(request_id, &e)
             }
         }
+    }
+
+    /// Whether the injected directory-sync failure is on (see [`Daemon::set_dir_sync_fault`]).
+    pub(crate) fn dir_sync_fault(&self) -> bool {
+        self.dir_sync_fault.load(Ordering::SeqCst)
+    }
+
+    /// Makes the directory sync that follows the credential's rename fail, to test that it is a
+    /// warning and not an error. Only with the `test-support` feature.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_dir_sync_fault(&self, on: bool) {
+        self.dir_sync_fault.store(on, Ordering::SeqCst);
     }
 
     /// The upload nonces (tests move their clock with `NonceStore::set_clock`).

@@ -103,15 +103,36 @@ fn sibling(cred: &Path, suffix: &str) -> std::path::PathBuf {
 ///
 /// 1. a temporary file in the same directory, created exclusively (a stale one is replaced; a link
 ///    is refused), written, `fsync`ed;
-/// 2. if `<cred>.old` already exists it is **kept as it is** (it is the last token that an
-///    `OpenRepo` proved) and nothing is linked; otherwise, if `cred` exists, it is hard-linked to a
+/// 2. if `<cred>.old` already exists it is **kept as it is** (the rollback of the earlier
+///    replacement, until an `OpenRepo` proves the current credential) and nothing is linked; otherwise, if `cred` exists, it is hard-linked to a
 ///    temporary name and that is renamed to `<cred>.old`, so a crash never leaves a half-made
 ///    `.old`;
 /// 3. `rename` of the temporary file over `cred` and `fsync` of the directory.
 ///
-/// Returns whether a credential existed (the answer's `replaced`). Any error leaves `cred` as it
-/// was; the temporary files are removed. The plaintext is never here: `sealed` is ciphertext.
-pub fn store_drive_token(cred: &Path, sealed: &[u8]) -> std::io::Result<bool> {
+/// Returns whether a credential existed (the answer's `replaced`). An error **before** the
+/// `rename` leaves `cred` as it was; the temporary files are removed. **After** the `rename` the
+/// new credential is the credential: a failure of the directory `fsync` is reported in
+/// [`Stored::dir_sync_error`] for the caller to log, not as an error (docs/ipc.md 2.2). The
+/// plaintext is never here: `sealed` is ciphertext.
+pub fn store_drive_token(cred: &Path, sealed: &[u8]) -> std::io::Result<Stored> {
+    store_drive_token_with(cred, sealed, &|dir| std::fs::File::open(dir)?.sync_all())
+}
+
+/// What [`store_drive_token`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stored {
+    /// A credential existed (`SetBackupCredentialsResult.replaced`).
+    pub replaced: bool,
+    /// The kind of the error of the directory `fsync` that followed the `rename`, if it failed.
+    pub dir_sync_error: Option<std::io::ErrorKind>,
+}
+
+/// [`store_drive_token`] with the directory `fsync` supplied (tests make it fail).
+pub fn store_drive_token_with(
+    cred: &Path,
+    sealed: &[u8],
+    sync_dir: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<Stored> {
     use std::io::Write;
     let dir = cred
         .parent()
@@ -137,8 +158,11 @@ pub fn store_drive_token(cred: &Path, sealed: &[u8]) -> std::io::Result<bool> {
             std::fs::rename(&old_tmp, &old)?;
         }
         std::fs::rename(&tmp, cred)?;
-        std::fs::File::open(dir)?.sync_all()?;
-        Ok(existed)
+        // From here the new credential is in place: nothing below may fail the call.
+        Ok(Stored {
+            replaced: existed,
+            dir_sync_error: sync_dir(dir).err().map(|e| e.kind()),
+        })
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -167,7 +191,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let c = d.path().join("drive-token.cred");
         assert!(
-            !store_drive_token(&c, b"sealed-one").unwrap(),
+            !store_drive_token(&c, b"sealed-one").unwrap().replaced,
             "nothing replaced"
         );
         assert_eq!(std::fs::read(&c).unwrap(), b"sealed-one");
@@ -189,11 +213,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let c = d.path().join("drive-token.cred");
         store_drive_token(&c, b"one").unwrap();
-        assert!(store_drive_token(&c, b"two").unwrap(), "replaced");
+        assert!(store_drive_token(&c, b"two").unwrap().replaced, "replaced");
         assert_eq!(std::fs::read(&c).unwrap(), b"two");
         assert_eq!(std::fs::read(old_path(&c)).unwrap(), b"one");
         // A second replacement keeps the .old that exists: it is the last proven token.
-        assert!(store_drive_token(&c, b"three").unwrap());
+        assert!(store_drive_token(&c, b"three").unwrap().replaced);
         assert_eq!(std::fs::read(&c).unwrap(), b"three");
         assert_eq!(std::fs::read(old_path(&c)).unwrap(), b"one");
         assert_eq!(
@@ -234,6 +258,25 @@ mod tests {
         // A failure (the directory is gone) leaves nothing behind and no credential.
         let gone = d.path().join("missing").join("drive-token.cred");
         assert!(store_drive_token(&gone, b"x").is_err());
+    }
+
+    #[test]
+    fn a_failed_directory_sync_after_the_rename_is_reported_not_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let c = d.path().join("drive-token.cred");
+        store_drive_token(&c, b"one").unwrap();
+        let s = store_drive_token_with(&c, b"two", &|_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        })
+        .unwrap();
+        assert!(s.replaced);
+        assert_eq!(s.dir_sync_error, Some(std::io::ErrorKind::PermissionDenied));
+        // The new credential is in place, with its .old, and nothing is left over.
+        assert_eq!(std::fs::read(&c).unwrap(), b"two");
+        assert_eq!(std::fs::read(old_path(&c)).unwrap(), b"one");
+        assert!(!sibling(&c, ".new").exists());
+        let ok = store_drive_token(&c, b"three").unwrap();
+        assert_eq!(ok.dir_sync_error, None);
     }
 
     #[test]

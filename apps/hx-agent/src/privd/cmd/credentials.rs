@@ -15,13 +15,13 @@
 //! never in an error, a log line, the audit log or a progress frame.
 
 use hx_crypto::sealed::{NONCE_LEN, SealedKind, open_secret};
-use hx_ipc::privd::is_drive_token_value;
 use hx_ipc::privd::pb::{self, ErrorDetail, Role, SecretKind, response};
+use hx_ipc::privd::{drive_token_json, is_drive_token_value};
 use hx_provision::incus::Transport;
 use zeroize::Zeroizing;
 
 use crate::privd::audit::role_name;
-use crate::privd::backup::creds::store_drive_token;
+use crate::privd::backup::creds::store_drive_token_with;
 use crate::privd::backup::slot::kind_name;
 use crate::privd::credseal::{self, Limits, SealError};
 use crate::privd::daemon::{Ctx, Daemon, Reply};
@@ -34,10 +34,6 @@ use crate::privd::state::Flag;
 /// The fixed text of every failure to open a sealed secret (ipc.md 5.2): which check failed is
 /// not an oracle for a compromised gatewayd.
 const NOT_ACCEPTED: &str = "the sealed secret was not accepted";
-
-/// The credential's JSON around the checked token (ipc.md 29 b).
-const JSON_PREFIX: &[u8] = br#"{"refresh_token": ""#;
-const JSON_SUFFIX: &[u8] = br#""}"#;
 
 fn refused() -> CmdError {
     CmdError::denied(NOT_ACCEPTED)
@@ -127,26 +123,13 @@ fn open_sealed<T: Transport + Clone + 'static>(
     .map_err(|_| refused())
 }
 
-/// The token file's JSON, by hand, in one `Zeroizing` buffer, and where the value sits in it.
-fn token_json(value: &[u8]) -> (Zeroizing<Vec<u8>>, std::ops::Range<usize>) {
-    let mut json = Zeroizing::new(Vec::with_capacity(
-        JSON_PREFIX.len() + value.len() + JSON_SUFFIX.len(),
-    ));
-    json.extend_from_slice(JSON_PREFIX);
-    let start = json.len();
-    json.extend_from_slice(value);
-    let end = json.len();
-    json.extend_from_slice(JSON_SUFFIX);
-    (json, start..end)
-}
-
 fn job_running<T: Transport + Clone + 'static>(d: &Daemon<T>, busy: &str) -> CmdError {
     let msg = match d.backups().current(busy) {
         Some(s) => format!(
-            "a {} job is running; the token is replaced when no job holds it",
+            "a {} job is running; try again when the job ends (nothing is queued)",
             kind_name(s.kind)
         ),
-        None => "a backup job or an admission is in progress; try again shortly".to_string(),
+        None => "a backup job or an admission is in progress; try again when it ends (nothing is queued)".to_string(),
     };
     let mut e = CmdError::exhausted(msg, 0).with_detail(ErrorDetail::JobRunning);
     e.retryable = true;
@@ -195,12 +178,12 @@ pub async fn set_backup_credentials<T: Transport + Clone + 'static>(
         if !is_drive_token_value(&value) {
             return Err(bad_value());
         }
-        token_json(&value)
+        drive_token_json(&value)
     } else {
         if !is_drive_token_value(given.expose()) {
             return Err(bad_value());
         }
-        let built = token_json(given.expose());
+        let built = drive_token_json(given.expose());
         drop(given);
         built
     };
@@ -231,17 +214,32 @@ pub async fn set_backup_credentials<T: Transport + Clone + 'static>(
             }
         })?;
     let cred = d.cfg.creds_dir.join("drive-token.cred");
-    let replaced = store_drive_token(&cred, &sealed).map_err(|e| {
+    let fault = d.dir_sync_fault();
+    let stored = store_drive_token_with(&cred, &sealed, &|dir| {
+        if fault {
+            return Err(std::io::Error::other("injected directory sync failure"));
+        }
+        std::fs::File::open(dir)?.sync_all()
+    })
+    .map_err(|e| {
         log::error(&format!(
             "set_backup_credentials: cannot write the credential: {}",
             e.kind()
         ));
         CmdError::internal("the sealed credential could not be written")
     })?;
+    // The `rename` has succeeded: the new credential is the credential. A directory sync that
+    // failed after it is a warning, and steps 4 and 5 still run (ipc.md 2.2).
+    if let Some(kind) = stored.dir_sync_error {
+        log::warn(&format!(
+            "set_backup_credentials: the directory sync after the rename failed: {kind}"
+        ));
+    }
+    let replaced = stored.replaced;
     drop(sealed);
 
-    // Step 4: make the running state follow. A failed stop is not an error: the helper exits by
-    // itself 60 s after its last connection (ipc.md 24).
+    // Step 4: make the running state follow. A failed stop is not an error for this command, but
+    // `stop_drive_helper` then marks the helper stale: no job is served by it (decision 52).
     if let Err(why) = d.backups().stop_drive_helper().await {
         log::warn(&format!(
             "set_backup_credentials: cannot stop the Drive helper: {why}"

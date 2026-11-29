@@ -965,17 +965,18 @@ async fn a_plain_token_from_admin_needs_no_owner_key_no_recipient_key_and_no_non
 async fn the_slot_layout_and_the_desktop_are_checked() {
     let r = rig();
     make_ready(&r).await;
-    // An unknown desktop is NOT_FOUND and spends no nonce.
-    begin(&r, Role::Admin).await;
-    let resp = call(
-        &r.h,
-        Role::Admin,
-        plain_request("nosuch", TOKEN.len()),
-        vec![TOKEN.to_vec()],
-    )
-    .await;
+    // An unknown desktop is NOT_FOUND and spends no nonce: a sealed slot with a valid Admin nonce
+    // (issued for `main`) is sent to `nosuch`, and the nonce is still usable for `main` after.
+    let (nonce, t) = begin(&r, Role::Admin).await;
+    let id = r.owner.public_key().key_id();
+    let pk = r.recipient.public_key();
+    let boxed = seal(&r.owner, &pk, "nosuch", &nonce, t + 600, TOKEN);
+    let resp = set_sealed(&r, Role::Admin, "nosuch", &nonce, id, boxed).await;
     assert_eq!(err(&resp).code(), ErrorCode::NotFound);
     assert_eq!(r.h.daemon.nonce_store().outstanding(Role::Admin), 1);
+    let boxed = seal(&r.owner, &pk, "main", &nonce, t + 600, TOKEN);
+    ok(set_sealed(&r, Role::Admin, "main", &nonce, id, boxed).await);
+    assert_eq!(r.h.daemon.nonce_store().outstanding(Role::Admin), 0);
     // No slot, two slots, or a slot of another kind.
     let mut none = plain_request("main", 0);
     none.secret_slots.clear();
@@ -1130,6 +1131,184 @@ async fn a_failed_stop_of_the_helper_is_not_an_error() {
     .await;
     assert!(!replaced(resp), "the credential was written");
     assert_eq!(stops(&r), 1);
+    // The failed stop marks the helper stale (decision 52).
+    assert!(r.h.daemon.backups().helper_may_be_stale());
+}
+
+fn replaced_lines(r: &Rig) -> usize {
+    r.h.audit
+        .lines()
+        .iter()
+        .filter(|l| l.contains("drive token replaced by"))
+        .count()
+}
+
+async fn add_desktop(r: &Rig, id: &str) {
+    r.h.incus.add_desktop(
+        &format!("hx-{id}"),
+        "ubuntu-24.04-xfce-basic",
+        "alice",
+        true,
+    );
+    r.h.daemon.register_desktop(id).unwrap();
+}
+
+#[tokio::test]
+async fn after_a_set_the_reconnect_flag_is_cleared_and_exactly_one_audit_line_is_written() {
+    let r = rig();
+    make_ready(&r).await;
+    r.h.daemon.set_flag(None, Flag::DriveReconnect, true);
+    ok(good_upload(&r, Role::Gateway, TOKEN).await);
+    assert!(!r.h.daemon.flags_for("main").contains(&Flag::DriveReconnect));
+    assert_eq!(replaced_lines(&r), 1, "{}", audit_text(&r));
+    assert!(
+        !r.h.daemon.backups().helper_may_be_stale(),
+        "the stop worked"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_directory_sync_after_the_rename_is_a_warning_and_the_command_goes_on() {
+    let r = rig();
+    make_ready(&r).await;
+    r.h.daemon.set_flag(None, Flag::DriveReconnect, true);
+    r.h.daemon.set_dir_sync_fault(true);
+    // Success: the credential is in place, the helper was stopped, the flag cleared, one audit line.
+    assert!(!replaced(good_upload(&r, Role::Gateway, TOKEN).await));
+    assert_eq!(std::fs::read(r.cred()).unwrap(), binary_answer(1));
+    assert_eq!(stops(&r), 1);
+    assert!(!r.h.daemon.flags_for("main").contains(&Flag::DriveReconnect));
+    assert_eq!(replaced_lines(&r), 1, "{}", audit_text(&r));
+    // A second one replaces it, with the .old rule, still under the fault.
+    r.h.clock.advance_secs(601);
+    assert!(replaced(good_upload(&r, Role::Gateway, TOKEN).await));
+    assert_eq!(replaced_lines(&r), 2);
+}
+
+#[tokio::test]
+async fn a_nonce_for_another_desktop_is_refused_and_stays_usable_for_its_own() {
+    let r = rig();
+    make_ready(&r).await;
+    add_desktop(&r, "other").await;
+    let R::BeginSecretUpload(b) =
+        ok(begin_kind(&r, Role::Gateway, SecretKind::DriveToken, "other").await)
+    else {
+        panic!()
+    };
+    let nonce: [u8; 16] = b.upload_nonce.as_ref().try_into().unwrap();
+    let t = b.server_time_unix;
+    let id = r.owner.public_key().key_id();
+    let pk = r.recipient.public_key();
+    // Presented for `main`: refused (a box sealed for `main`, so only the nonce can be at fault).
+    let boxed = seal(&r.owner, &pk, "main", &nonce, t + 600, TOKEN);
+    let resp = set_sealed(&r, Role::Gateway, "main", &nonce, id, boxed).await;
+    assert_eq!(err(&resp).message, DENIED);
+    assert_eq!(
+        r.h.daemon.nonce_store().outstanding(Role::Gateway),
+        1,
+        "it stays"
+    );
+    // Still good for `other`.
+    let boxed = seal(&r.owner, &pk, "other", &nonce, t + 600, TOKEN);
+    ok(set_sealed(&r, Role::Gateway, "other", &nonce, id, boxed).await);
+    assert_eq!(r.h.daemon.nonce_store().outstanding(Role::Gateway), 0);
+}
+
+#[tokio::test]
+async fn a_cancel_or_deadline_before_the_write_refuses_and_nothing_is_written() {
+    use hx_agent::privd::cancel::CancelReason;
+    let r = rig();
+    make_ready(&r).await;
+    for reason in [CancelReason::Cancelled, CancelReason::Deadline] {
+        let mut ctx = Ctx::new(Role::Admin);
+        ctx.secrets = vec![Some(Secret::new(TOKEN.to_vec()))];
+        ctx.cancel.cancel(reason);
+        let resp =
+            r.h.daemon
+                .handle(plain_request("main", TOKEN.len()), ctx)
+                .await;
+        assert!(
+            matches!(
+                err(&resp).code(),
+                ErrorCode::Cancelled | ErrorCode::DeadlineExceeded
+            ),
+            "{resp:?}"
+        );
+    }
+    assert!(!r.cred().exists() && r.seal.plaintexts().is_empty());
+    assert_eq!(stops(&r), 0);
+    assert_eq!(replaced_lines(&r), 0);
+    // The slots were released: they can all be taken again.
+    drop(
+        r.h.daemon
+            .backups()
+            .take_all_slots()
+            .expect("slots are free"),
+    );
+}
+
+#[tokio::test]
+async fn a_second_set_waits_for_the_desktop_lock_and_then_runs() {
+    let r = rig();
+    make_ready(&r).await;
+    let held =
+        r.h.daemon
+            .lock_desktop(&Ctx::new(Role::Admin), "main", true)
+            .await
+            .unwrap();
+    let d = r.h.daemon.clone();
+    let task = tokio::spawn(async move {
+        let mut ctx = Ctx::new(Role::Admin);
+        ctx.secrets = vec![Some(Secret::new(TOKEN.to_vec()))];
+        d.handle(plain_request("main", TOKEN.len()), ctx).await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!task.is_finished(), "it waits for the lock");
+    assert!(!r.cred().exists() && r.seal.plaintexts().is_empty());
+    drop(held);
+    let resp = tokio::time::timeout(Duration::from_secs(20), task)
+        .await
+        .expect("it ran once the lock was free")
+        .unwrap();
+    assert!(!replaced(resp));
+    assert_eq!(replaced_lines(&r), 1);
+}
+
+#[tokio::test]
+async fn partly_taken_slots_are_released_when_one_desktop_is_busy() {
+    let r = rig();
+    make_ready(&r).await;
+    for id in ["alpha", "gamma"] {
+        add_desktop(&r, id).await;
+    }
+    let mut all = r.h.daemon.backups().take_all_slots().expect("all free");
+    assert_eq!(all.len(), 3, "alpha, gamma and main (in that order)");
+    // Keep only the middle one (gamma) busy, as a running job of it would.
+    let busy = all.remove(1);
+    drop(all);
+    // alpha is taken first, then gamma fails: alpha must not stay taken.
+    assert_eq!(r.h.daemon.backups().take_all_slots().unwrap_err(), "gamma");
+    drop(busy);
+    drop(
+        r.h.daemon
+            .backups()
+            .take_all_slots()
+            .expect("nothing leaked"),
+    );
+}
+
+#[tokio::test]
+async fn a_leftover_old_credential_marks_the_helper_stale_at_start() {
+    let r = rig();
+    make_ready(&r).await;
+    assert!(!r.h.daemon.backups().helper_may_be_stale());
+    ok(good_upload(&r, Role::Gateway, TOKEN).await);
+    r.h.clock.advance_secs(601);
+    assert!(replaced(good_upload(&r, Role::Gateway, TOKEN).await));
+    assert!(r.cred().with_file_name("drive-token.cred.old").exists());
+    // A privd that starts now (a crash between the write and the stop is the case) is stale
+    // until a stop succeeds.
+    assert!(r.h.restart_daemon().backups().helper_may_be_stale());
 }
 
 // ----- rate limits and hygiene ----------------------------------------------------------------

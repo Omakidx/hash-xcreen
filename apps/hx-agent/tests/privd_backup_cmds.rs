@@ -608,6 +608,50 @@ async fn a_successful_open_repo_clears_drive_reconnect_and_a_failed_one_does_not
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_helper_that_may_hold_the_old_token_is_stopped_before_a_job_and_never_serves_one_while_it_runs()
+ {
+    // Decision 52: a failed stop after a replacement leaves a stale helper.
+    let rig = Rig::ready().await;
+    rig.env.set_flag(None, Flag::DriveReconnect, true);
+    let old = rig.cfg.drive_cred.with_file_name("drive-token.cred.old");
+    std::fs::write(&old, b"sealed-previous").unwrap();
+    rig.host.fail_always(
+        "stop_drive_service",
+        HostError::Failed("systemctl stop failed".into()),
+    );
+    assert!(rig.runner.stop_drive_helper().await.is_err());
+    assert!(rig.runner.helper_may_be_stale());
+    let stops = rig.host.count("stop_drive_service");
+
+    // The job's admission retries the stop; while it fails the job is refused, retryable, and
+    // nothing is created, `.old` survives and DRIVE_RECONNECT stays.
+    let e = err_of(run(&rig, gw()).await);
+    assert_eq!(e.code, ErrorCode::Unavailable, "{e:?}");
+    assert!(e.retryable);
+    assert_eq!(
+        rig.host.count("stop_drive_service"),
+        stops + 1,
+        "the stop was retried"
+    );
+    assert_eq!(rig.host.count("create_helper"), 0, "no job was started");
+    assert!(old.exists(), "the only rollback survives");
+    assert!(rig.env.has_flag(None, Flag::DriveReconnect));
+    assert!(rig.runner.helper_may_be_stale());
+
+    // Once the stop works the same request runs, and its OpenRepo may now remove `.old`.
+    rig.host.clear_failure("stop_drive_service");
+    rig.worker(backup_ok);
+    run(&rig, gw()).await.unwrap();
+    rig.until("the flag to clear", || {
+        !rig.env.has_flag(None, Flag::DriveReconnect)
+    })
+    .await;
+    finished(&rig, rpb::JobKind::Backup).await;
+    assert!(!rig.runner.helper_may_be_stale());
+    assert!(!old.exists(), "proven by an OpenRepo on a fresh helper");
+}
+
 // ----- BackupCancel ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
