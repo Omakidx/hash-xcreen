@@ -25,7 +25,9 @@ use zeroize::Zeroizing;
 use super::completed::{
     CompletedRecord, MAX_FORGET_PER_JOB, entry_from_result, forget_list, quota_estimate,
 };
-use super::creds::{CredError, backup_key_present, drive_token_present, read_backup_key};
+use super::creds::{
+    CredError, backup_key_present, drive_token_present, read_backup_key, remove_old_drive_token,
+};
 use super::drive_link::{self, OpenParams};
 use super::history::{History, HistoryEntry};
 use super::host::{BackupHost, HelperPlan, HostKind};
@@ -1005,6 +1007,35 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         self.inner.env.desktop_known(desktop) && crate::privd::is_safe_desktop_id(desktop)
     }
 
+    /// Takes **every** desktop's job slot (`SetBackupCredentials`, ipc.md 6.14 step 2): a running
+    /// job holds the Drive token open, and a credential replaced under it would leave the job half
+    /// on the old one. Either all slots come back or none: when one is held, the ones already taken
+    /// are released and `Err` names that desktop (a job or an admission is in progress there).
+    /// The guards release their slots when dropped.
+    pub fn take_all_slots(&self) -> Result<Vec<SlotGuard>, String> {
+        let mut ids = self.inner.env.desktops();
+        ids.sort();
+        let mut guards = Vec::with_capacity(ids.len());
+        for id in ids {
+            match self.inner.slots.take(&id) {
+                Some(g) => guards.push(g),
+                None => return Err(id),
+            }
+        }
+        Ok(guards)
+    }
+
+    /// Stops the Drive helper (`systemctl stop hx-drive.service`) so that its cached token is never
+    /// used again: the next job's socket activation starts it with the credential then on disk.
+    /// The error text is for the journal.
+    pub async fn stop_drive_helper(&self) -> Result<(), String> {
+        self.inner
+            .host
+            .stop_drive_service()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     /// The back-off of `desktop` while it runs (`backoff.json`); `None` when there is none or
     /// it has passed or cannot be read.
     pub fn backoff(&self, desktop: &str) -> Option<Backoff> {
@@ -1658,6 +1689,17 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
                     i.env.audit(
                         "needs_attention=DRIVE_RECONNECT cleared (the Drive helper opened the repository)",
                     );
+                }
+                // The same answer proves the token that `SetBackupCredentials` stored, so the
+                // credential it replaced is no longer needed for a rollback (ipc.md 2.2, 26).
+                match remove_old_drive_token(&i.cfg.drive_cred) {
+                    Ok(true) => i.env.audit(
+                        "the previous drive token credential was removed (the Drive helper opened the repository)",
+                    ),
+                    Ok(false) => {}
+                    Err(e) => crate::privd::log::warn(&format!(
+                        "cannot remove the previous drive token credential: {e}"
+                    )),
                 }
                 if open.takeover {
                     // The new owner starts no write job for 2 minutes (ipc.md section 29).

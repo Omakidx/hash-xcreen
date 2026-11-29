@@ -35,6 +35,7 @@ use super::identity::{self, Violation};
 use super::image::ImageDeps;
 use super::limiter::{Limiter, Purpose};
 use super::log;
+use super::nonce::NonceStore;
 use super::pepper::Pepper;
 use super::probe::{HostProbe, SystemProbe};
 use super::progress::ProgressSender;
@@ -81,6 +82,9 @@ pub struct Ctx {
     pub request_id: u64,
     /// Secrets by slot number, each filled once.
     pub secrets: Vec<Option<Secret>>,
+    /// The request's declared slots (kind, sealed, nonce, signer key id; nothing secret), set by
+    /// [`Daemon::handle`] from the request.
+    pub slots: Vec<pb::SecretSlot>,
     /// Fires on `Cancel`, deadline or a closed connection.
     pub cancel: CancelToken,
     /// Progress frames of this request.
@@ -99,6 +103,7 @@ impl Ctx {
             },
             request_id: 1,
             secrets: Vec::new(),
+            slots: Vec::new(),
             cancel: CancelToken::new(),
             progress: ProgressSender::discard(),
         }
@@ -159,6 +164,8 @@ pub struct Daemon<T: Transport + Clone + 'static> {
     pub(crate) pepper: Pepper,
     /// The sealing key (`$CREDENTIALS_DIRECTORY/privd-recipient`), read once at start (ipc.md 2).
     pub(crate) recipient: Recipient,
+    /// The outstanding upload nonces of sealed secrets (`BeginSecretUpload`, ipc.md 5.2, 6.14).
+    pub(crate) nonces: NonceStore,
     pub(crate) locks: Locks,
     pub(crate) catalog: Catalog,
     conns: Arc<ConnCounter>,
@@ -258,6 +265,7 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
             limiter: Mutex::new(limiter),
             pepper,
             recipient,
+            nonces: NonceStore::new(Arc::new(SystemMono::new())),
             locks: Locks::new(),
             catalog,
             conns: Arc::new(ConnCounter::default()),
@@ -652,6 +660,7 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
         };
         let info = command_info(cmd);
         let desktop = auth::desktop_of(cmd).map(str::to_string);
+        ctx.slots.clone_from(&req.secret_slots);
         let result = self.admit_and_run(&req, cmd, &mut ctx).await;
         let refusal = result.as_ref().err().is_some_and(|e| {
             matches!(
@@ -702,6 +711,11 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
                 error_response(request_id, &e)
             }
         }
+    }
+
+    /// The upload nonces (tests move their clock with `NonceStore::set_clock`).
+    pub fn nonce_store(&self) -> &NonceStore {
+        &self.nonces
     }
 
     /// How many keys the rate limiter holds (tests: it must stay bounded).
@@ -800,11 +814,17 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
         }
         let phase = self.phase();
         auth::authorize(ctx.role, req, phase)?;
-        // Sealed secrets need HPKE (Phase 2). A slot marked sealed must never be used as if it
-        // were the plain value: refuse it.
-        if req.secret_slots.iter().any(|s| s.sealed) {
+        // A slot marked sealed must never be used as if it were the plain value. Only a sealed
+        // `DRIVE_TOKEN` of `SetBackupCredentials` is opened (ipc.md 5.2); a sealed
+        // `USER_PASSWORD`, or a sealed slot of a command that is still reserved, stays
+        // `UNIMPLEMENTED`.
+        if req
+            .secret_slots
+            .iter()
+            .any(|s| s.sealed && !sealed_slot_is_served(cmd, s))
+        {
             return Err(CmdError::unimplemented(
-                "sealed secrets are not available in this release",
+                "sealed secrets are not available for this command in this release",
             ));
         }
         if info.reserved {
@@ -906,6 +926,10 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
             Command::SetClientPresence(r) => {
                 backup::set_client_presence(&self.backup, ctx, r).await
             }
+            Command::BeginSecretUpload(r) => credentials::begin_secret_upload(self, ctx, r),
+            Command::SetBackupCredentials(r) => {
+                credentials::set_backup_credentials(self, ctx, r).await
+            }
             // UpgradeIncus and the reserved Phase 2 commands never get here (`reserved`), but the
             // match stays total.
             _ => Err(CmdError::unimplemented("reserved command")),
@@ -933,6 +957,14 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
         }
         newly
     }
+}
+
+/// Whether privd opens this sealed slot: only a sealed `DRIVE_TOKEN` of `SetBackupCredentials`
+/// (ipc.md 5.2). Every other sealed slot is refused as `UNIMPLEMENTED` before any rate limit or
+/// nonce is touched.
+fn sealed_slot_is_served(cmd: &Command, slot: &pb::SecretSlot) -> bool {
+    matches!(cmd, Command::SetBackupCredentials(_))
+        && slot.kind == pb::SecretKind::DriveToken as i32
 }
 
 /// The desktop as loaded from Incus.

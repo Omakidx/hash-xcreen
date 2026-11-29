@@ -1003,9 +1003,9 @@ async fn n11_a_slow_host_refresh_at_start_does_not_block_the_accept_loop() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_admin_plain_drive_token_is_valid_and_still_unimplemented() {
-    // W5c-1: the Admin exception passes validation and authorization; the command itself stays
-    // reserved until W5c-3.
+async fn an_admin_plain_drive_token_is_valid_and_reaches_the_command() {
+    // The Admin exception passes validation and authorization; since W5c-3 the command runs and
+    // finds no desktop `main` here (the stored-token paths are in privd_credentials.rs).
     let h = Harness::start(me());
     open_window(&h).await;
     let mut req = request(
@@ -1024,5 +1024,5 @@ async fn an_admin_plain_drive_token_is_valid_and_still_unimplemented() {
     let mut ctx = Ctx::new(Role::Admin);
     ctx.secrets = vec![Some(hx_ipc::secret::Secret::new(vec![b'a'; 40]))];
     let r = h.daemon.handle(req, ctx).await;
-    assert_eq!(err_of(&r).0, ErrorCode::Unimplemented, "{r:?}");
+    assert_eq!(err_of(&r).0, ErrorCode::NotFound, "{r:?}");
 }

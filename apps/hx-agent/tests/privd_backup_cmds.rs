@@ -578,6 +578,10 @@ async fn a_successful_open_repo_clears_drive_reconnect_and_a_failed_one_does_not
     // D5.
     let rig = Rig::ready().await;
     rig.env.set_flag(None, Flag::DriveReconnect, true);
+    // `SetBackupCredentials` left the previous credential as `.old` (ipc.md 2.2, 26): it is the
+    // rollback until an OpenRepo proves the new token.
+    let old = rig.cfg.drive_cred.with_file_name("drive-token.cred.old");
+    std::fs::write(&old, b"sealed-previous").unwrap();
     rig.drive.knobs.lock().unwrap().open_error = Some(rpb::ErrorClass::Transient);
     run(&rig, gw()).await.unwrap();
     finished(&rig, rpb::JobKind::Backup).await;
@@ -585,6 +589,7 @@ async fn a_successful_open_repo_clears_drive_reconnect_and_a_failed_one_does_not
         rig.env.has_flag(None, Flag::DriveReconnect),
         "an OpenRepo that failed proves nothing"
     );
+    assert!(old.exists(), "a failed OpenRepo keeps the rollback");
     rig.drive.knobs.lock().unwrap().open_error = None;
     rig.worker(backup_ok);
     run(&rig, gw()).await.unwrap();
@@ -594,6 +599,13 @@ async fn a_successful_open_repo_clears_drive_reconnect_and_a_failed_one_does_not
     .await;
     finished(&rig, rpb::JobKind::Backup).await;
     assert!(rig.audit().contains("DRIVE_RECONNECT cleared"));
+    // The same answer proved the token, so the rollback is gone and the credential stays.
+    assert!(!old.exists(), "a successful OpenRepo removes .old");
+    assert!(rig.cfg.drive_cred.is_file());
+    assert!(
+        rig.audit()
+            .contains("previous drive token credential was removed")
+    );
 }
 
 // ----- BackupCancel ---------------------------------------------------------------------------

@@ -374,13 +374,8 @@ async fn the_commands_that_stay_reserved_still_answer_unimplemented() {
     ready(&h).await;
     for c in [
         Command::SetBackupSchedule(Default::default()),
-        Command::SetBackupCredentials(Default::default()),
         Command::RestoreConfirm(Default::default()),
         Command::GenerateRecoveryKey(Default::default()),
-        Command::BeginSecretUpload(pb::BeginSecretUploadRequest {
-            kind: pb::SecretKind::DriveToken as i32,
-            desktop_id: "main".into(),
-        }),
         Command::GetRecoveryKeyBox(Default::default()),
         Command::ConfirmRecoveryKey(Default::default()),
     ] {

@@ -507,6 +507,7 @@ impl<T: Transport + Clone + 'static> Conn<T> {
             peer: self.peer,
             request_id: id,
             secrets,
+            slots: Vec::new(),
             cancel: cancel.clone(),
             progress,
         };
