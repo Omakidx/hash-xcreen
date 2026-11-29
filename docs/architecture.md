@@ -349,7 +349,7 @@ The file is root 0600, written atomically (`privd::state::write_atomic`). The in
 | `packages` | `dpkg-query` reports the packages installed |
 | `release` | `current` resolves to a complete directory whose `VERSION` equals the agent's version |
 | `system-files`, `config` | content hashes equal; the `hx-agent` link is ours or the name is taken by something else |
-| `credentials` | both `.cred` files exist and decrypt to 32 bytes (decrypted into a pipe that is read and zeroized), and no `pepper.key` remains |
+| `credentials` | all four `.cred` files (`pepper`, `identity`, `backup-key`, `privd-recipient`) exist (0600) and decrypt (to 32 bytes; `backup-key` to its 43 base64url characters; decrypted into a pipe that is read and zeroized), and no `pepper.key` remains |
 | `units` | `is-enabled`, `is-active`, and privd answers `Hello` and `GetHostInfo` |
 | `incus` | the version reported by `GetHostInfo` |
 | `setup-window`, `host` | always called (they converge), then `GetHostInfo` (`pool`, `host_firewall_loaded`, `sysctl_ok`) |
@@ -379,7 +379,7 @@ With the global `--json`, stdout carries only JSON Lines; human text goes to std
 {"v":1,"t":"step","id":"desktop","privd_stage":"BUILD","index":3,"total":12,"step":"…","percent":255}
 {"v":1,"t":"warn","id":"<stage-id>","message":"…"}
 {"v":1,"t":"result","ok":true,"exit":0,"install_id":"<32 hex>","agent_version":"x.y.z",
- "server_public_key":"<64 hex Ed25519>","addresses":["…"],"port":443,
+ "server_public_key":"<64 hex Ed25519>","recipient_public_key":"<64 hex X25519>","key_id":0,"addresses":["…"],"port":443,
  "desktop":{"id":"main","path_taken":"BUILD|PREBUILT","reason_code":"build_requested","reason":"…","warnings":["…"],
             "image":{"build_id":"20261122.1","created_unix":0,"size":0,"release_bps":0,"mirror_bps":0}},
  "pairing":{"kind":"code|token|none","expires_at_unix_s":0},"port_rule":"ufw|nft|manual|none"}
@@ -391,6 +391,7 @@ With the global `--json`, stdout carries only JSON Lines; human text goes to std
 - `desktop.image` is present only when the desktop came from a prebuilt image (online or `--image-file`): the image's `build_id` (`YYYYMMDD.N`), `created_unix`, `size` in bytes, and the speed probe's `release_bps` and `mirror_bps` (bytes per second; 0 when not measured, as with `--image-file`).
 - `install.sh` emits `stage` lines with the ids `bootstrap-preflight`, `bootstrap-download` and `bootstrap-verify`, built from constant strings only.
 - `server_public_key` is derived when the identity seed is generated and kept in the state file. It lets the SSH app cross-check, over the SSH-authenticated channel, the key it will pin while pairing.
+- `recipient_public_key` (64 hex digits, X25519) and `key_id` (a JSON number, the `u32` key id of [ipc.md](ipc.md) §5.2) are privd's sealing key, derived by the `credentials` stage from `privd-recipient.cred` and kept in the state file next to `server_public_key`. The app pins the full public key over the SSH-authenticated channel and seals its uploads to it ([ipc.md](ipc.md) §5.2, decision 34). They are in every successful result, so a re-run of the installer prints them again.
 
 ## 6. Streaming
 
