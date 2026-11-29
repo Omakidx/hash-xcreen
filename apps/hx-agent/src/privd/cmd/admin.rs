@@ -1,5 +1,6 @@
 //! `ResetLockout`, `EnrolOwnerKey` (Admin only) and `RecordEvent` (ipc.md 6.13, 6.15).
 
+use hx_crypto::sealed::{OwnerPublicKey, SealedError};
 use hx_ipc::privd::pb::{self, AuditEvent, Role, response};
 use hx_provision::incus::Transport;
 
@@ -38,15 +39,23 @@ pub fn reset_lockout<T: Transport + Clone + 'static>(
     Ok(response::Result::ResetLockout(pb::ResetLockoutResult {}))
 }
 
-/// `EnrolOwnerKey` (Admin): records the owner public key (Phase 2 shape, accepted but unused
-/// now) in `owner-key` (0644). Replacing an enrolled key needs `replace`.
+/// `EnrolOwnerKey` (Admin): records the owner public key, 32 raw bytes of an X25519 key, in
+/// `owner-key` (0644). A wrong length, a low-order point and a non-canonical encoding are
+/// `INVALID_ARGUMENT` (`hx_crypto::sealed::OwnerPublicKey::from_bytes`, ipc.md 6.13). Replacing an
+/// enrolled key, or repairing a file that failed the check at start, needs `replace`.
 pub fn enrol_owner_key<T: Transport + Clone + 'static>(
     d: &Daemon<T>,
     r: pb::EnrolOwnerKeyRequest,
 ) -> Result<Reply, CmdError> {
-    if r.public_key.len() != 32 {
-        return Err(CmdError::invalid("enrol_owner_key.public_key"));
-    }
+    // The message names the field and the rule, never the bytes.
+    OwnerPublicKey::from_bytes(&r.public_key).map_err(|e| match e {
+        SealedError::LowOrderKey => {
+            CmdError::invalid("enrol_owner_key.public_key: a low-order point is not a key")
+        }
+        _ => {
+            CmdError::invalid("enrol_owner_key.public_key: 32 bytes, a canonical X25519 public key")
+        }
+    })?;
     let path = d.store.path("owner-key");
     if path.exists() && !r.replace {
         return Err(CmdError::precondition(

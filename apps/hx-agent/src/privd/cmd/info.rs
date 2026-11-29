@@ -7,6 +7,7 @@ use hx_provision::incus::Transport;
 
 use crate::privd::daemon::{Daemon, Reply};
 use crate::privd::error::CmdError;
+use crate::privd::recipient;
 use crate::privd::runner::{Program, Tool};
 use std::time::Duration;
 
@@ -95,12 +96,28 @@ pub async fn get_host_info<T: Transport + Clone + 'static>(
     }))
 }
 
-/// `GetRecipientKey`: the X25519 key that sealed secrets are encrypted to. Sealed secrets are
-/// Phase 2 (HPKE), so there is no recipient key yet.
+/// `GetRecipientKey` (class R, both roles; ipc.md 6.2): the X25519 key that sealed secrets are
+/// encrypted to, its 4-byte id (decision 33) and whether a valid owner key is enrolled. Nothing here
+/// is secret. Without a usable `privd-recipient` credential (a unit without the
+/// `LoadCredentialEncrypted=` line, or a malformed file) it is `FAILED_PRECONDITION`
+/// (`BACKUP_NOT_CONFIGURED`).
 pub async fn get_recipient_key<T: Transport + Clone + 'static>(
-    _d: &Daemon<T>,
+    d: &Daemon<T>,
 ) -> Result<Reply, CmdError> {
-    Err(CmdError::unimplemented(
-        "sealed secrets (and so the recipient key) arrive in Phase 2",
+    let Some(public) = d.recipient.public() else {
+        return Err(CmdError::precondition(
+            pb::ErrorDetail::BackupNotConfigured,
+            "sealed secrets are not set up on this server (the installer must run again)",
+        ));
+    };
+    let owner_key_enrolled = recipient::read_owner_key(&d.store.path("owner-key"))
+        .key()
+        .is_some();
+    Ok(response::Result::GetRecipientKey(
+        pb::GetRecipientKeyResult {
+            key_id: public.key_id(),
+            public_key: public.as_bytes().to_vec().into(),
+            owner_key_enrolled,
+        },
     ))
 }

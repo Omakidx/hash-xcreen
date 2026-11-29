@@ -76,6 +76,25 @@ fn an_honest_release_unpacks_with_sane_modes() {
 }
 
 #[test]
+fn the_drive_client_file_is_extracted_like_any_other_member() {
+    // ipc.md 29 a: the extractor has no allowlist, so the OAuth client of a release is unpacked
+    // beside the binaries, 0644 (the Drive helper's dynamic user must be able to read it).
+    let mut files = privd_update_common::good_files("1.1.0");
+    let content =
+        b"{\"client_id\":\"fake-test-client-id.apps.invalid\",\"client_secret\":\"FAKE\"}\n";
+    files.push(TarEntry::file("drive-client.json", content, 0o644));
+    let (t, r) = run(&files);
+    r.unwrap();
+    let p = t.path().join("root/drive-client.json");
+    assert_eq!(std::fs::read(&p).unwrap(), content);
+    assert_eq!(
+        std::fs::metadata(&p).unwrap().permissions().mode() & 0o7777,
+        0o644
+    );
+    nothing_outside(&t);
+}
+
+#[test]
 fn absolute_paths_are_refused() {
     let (t, r) = refused(&[TarEntry::file("/tmp/hx-absolute", b"x", 0o644)]);
     assert_eq!(r, Refusal::AbsolutePath);

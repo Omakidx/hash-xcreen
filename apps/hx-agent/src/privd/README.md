@@ -50,7 +50,7 @@ is an error: privd refuses to start rather than reset a lockout or a window.
 | `privd-state` | JSON: phase and setup window (`return_to`, start, expiry), desktop registry with per-desktop attention flags, host-wide flags, the last `SetupHost` options | 0600 |
 | `ratelimit` | JSON: `PepperVerify` failure times per purpose and the locks, `PepperEnrol` call times, current-password check times | 0600 |
 | `pepper.key` | 32 random bytes, the verifier pepper, **only when there is no systemd credential** (a development run, or a host that has not migrated yet; see "The pepper") | 0600 |
-| `owner-key` | the enrolled owner public key (Phase 2 shape) | 0644 |
+| `owner-key` | the enrolled owner public key: 32 raw bytes of an X25519 key, checked by `EnrolOwnerKey` and again at start (`recipient.rs`); a file that fails the check is treated as not enrolled, with one journal warning | 0644 |
 | `uninstall-state` | JSON: present once an `Uninstall` has begun (see "Uninstall"); while it exists privd refuses everything but `Uninstall` and Admin reads | 0600 |
 | `updates-state` | JSON: highest accepted manifest timestamp, the verified version, a `pending` update awaiting its health check, the last automatic rollback | 0600 |
 | `staging/` | privd's own verified copies: the staged manifest and signature (the artifact is an unnamed `O_TMPFILE`, never a name here) | dir 0700 |
@@ -64,6 +64,17 @@ by `hx-host-firewall.service`), `/etc/sysctl.d/90-hx-incus.conf` (0644), `/var/l
 The registry exists because `hx-provision`'s client has no "list instances" call: privd manages
 exactly the desktops it created (an id is written before its instance exists, so a crash leaves a
 record to clean up) and never touches an instance it did not.
+
+## The recipient key
+
+privd's sealing key (ipc.md 2, 5.2, 6.2) is the systemd credential `privd-recipient`
+(`$CREDENTIALS_DIRECTORY/privd-recipient`, exactly 32 raw bytes, an X25519 secret), made by the
+installer's `credentials` stage and loaded by `LoadCredentialEncrypted=privd-recipient:...` in the
+unit. `recipient.rs` reads it once at start under the rules of the backup key and the pepper (a
+regular file, a link refused, owned by root, no group or other permission). A unit without the line
+(a Phase 1 host that only self-updated) or a malformed file does not stop privd: `GetRecipientKey`
+and the sealed-secret commands answer `FAILED_PRECONDITION` (`BACKUP_NOT_CONFIGURED`), and a
+malformed file is one journal warning naming the credential, never its content.
 
 ## The pepper
 

@@ -385,6 +385,28 @@ mod tests {
     }
 
     #[test]
+    fn drive_client_json_is_optional_for_the_switch() {
+        // ipc.md 6.12: a release without the OAuth client still installs (the Drive helper then
+        // exits 75); one with it is switched to the same way, and the file is never required.
+        assert!(!REQUIRED_BINARIES.contains(&"drive-client.json"));
+        let (t, l) = layout();
+        install(t.path(), "1.0.0");
+        assert!(!t.path().join("1.0.0/drive-client.json").exists());
+        l.switch_to("1.0.0").unwrap();
+        install(t.path(), "1.1.0");
+        std::fs::write(
+            t.path().join("1.1.0/drive-client.json"),
+            b"{\"client_id\":\"fake\",\"client_secret\":\"fake\"}\n",
+        )
+        .unwrap();
+        assert_eq!(l.switch_to("1.1.0").unwrap().as_deref(), Some("1.0.0"));
+        assert!(t.path().join("current/drive-client.json").is_file());
+        // Back to the release without it.
+        assert_eq!(l.switch_to("1.0.0").unwrap().as_deref(), Some("1.1.0"));
+        assert!(!t.path().join("current/drive-client.json").exists());
+    }
+
+    #[test]
     fn an_incomplete_version_cannot_be_switched_to() {
         let (t, l) = layout();
         install(t.path(), "1.0.0");
