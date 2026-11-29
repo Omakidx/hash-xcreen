@@ -216,7 +216,7 @@ The agent reads no environment variable; its children get a cleared environment 
 | `--keyboard` | `^[a-z]{2}(\+[a-z0-9_-]{1,16})?$` | unset; interactive: the host's | fixed |
 | `--apps` | `basic`, `developer` | `basic` | fixed |
 | `--docker` | flag; counts as the isolation acknowledgement (interactive: a typed `yes` after the §4.3 warning); also decides the Incus source (§4.2) | off | after the desktop is ready: refused, use `hx-agent docker enable` or `disable` |
-| `--backup`, `--backup-keep` | `off`, `12h`, `24h`; integer 1 to 1000 | `off` | recorded only: stage `backup` is `deferred` (Phase 2, `SetBackupSchedule` is `UNIMPLEMENTED`); reconcilable |
+| `--backup`, `--backup-keep` | `off`, `12h`, `24h`; integer 1 to 1000 | `off` | recorded only: the schedule is not applied (Phase 2, `SetBackupSchedule` is `UNIMPLEMENTED`); stage `backup` is `deferred` unless the app sent the Drive token (stdin record 5); reconcilable |
 | `--cpu`, `--memory`, `--disk` | cpu 1 to the host's CPUs; memory in MiB or `NG`/`NM`, at least 1024 and at most RAM − max(1536 MiB, 25%); disk in GiB, at least 8 | privd defaults | reconcilable (`SetLimits` once the desktop is ready) |
 | `--storage-device` | whole, unmounted block device with no signature (read-only pre-check; privd checks again) | loop file | fixed once stage `host` is done |
 | `--image` | `auto`, `build`, `prebuilt` | `auto` (§4.3: privd decides and reports a reason code) | fixed |
@@ -276,7 +276,7 @@ Every stage has a `check()` and a `run()`. It is skipped only when it is recorde
 | 13 | `desktop` | privd; in `--pair` mode gatewayd | `CreateDesktop` ([ipc.md](ipc.md) §6.5). With `--image-file` the installer first copies the image, manifest and signature into `/var/lib/hx/import/` (`O_EXCL` temporary name, then `renameat` relative to the directory fd, re-hashing while copying) and passes the base name |
 | 14 | `verifiers` | installer, gatewayd, privd; in `--pair` mode gatewayd | Argon2id in the installer (in `--pair` mode in gatewayd), the pepper step through privd's `PepperEnrol`, stored by gatewayd (`SetPasswordVerifier`, `SetPinVerifier`) |
 | 15 | `owner-key` | privd | `EnrolOwnerKey` when the app supplied a key (an X25519 key, ipc.md §5.2) |
-| 16 | `backup` | n/a | Phase 2: recorded only, state `deferred` |
+| 16 | `backup` | privd | `--ssh` with stdin record 5: `SetBackupCredentials` for `main` as Admin with the plain Drive token (ipc.md §5.4, decision 51); otherwise recorded only, state `deferred`, and the output says backups are not configured |
 | 17 | `pairing` | installer, gatewayd | `--interactive`: `CreatePairingCode` with a 15-minute life, printed with the global addresses, the port and the expiry. `--ssh`: the app's own token, if sent |
 | 18 | `finish` | privd, gatewayd; in `--pair` mode gatewayd | `FinishSetup` and `SetupWindow{close}` |
 | 19 | `done` | installer | Mark the install complete |
