@@ -406,11 +406,21 @@ pub fn owner_key_run(ctx: &mut Ctx<'_>) -> Result<Outcome> {
 /// The backup schedule (`--backup`) is only recorded in the options (Phase 2: `SetBackupSchedule`
 /// is `UNIMPLEMENTED`).
 pub fn backup_run(ctx: &mut Ctx<'_>) -> Result<Outcome> {
-    match ctx.secrets.drive_token.as_ref() {
+    // Taken out of the context: the token is not held after this stage, whatever its outcome.
+    match ctx.secrets.drive_token.take() {
         Some(token) => {
             // A refusal (the sealing unit missing, a running job) fails the stage with privd's
             // error: the app asked for the token to be stored, and a resume sends it again.
-            ctx.daemons.set_backup_credentials(DESKTOP_ID, token)?;
+            ctx.daemons.set_backup_credentials(DESKTOP_ID, &token)?;
+            drop(token);
+            Ok(Outcome::Done)
+        }
+        None if drive_token_stored(ctx) => {
+            // An interactive re-run: a credential is already there.
+            if ctx.mode.builds_desktop() {
+                ctx.progress
+                    .human_out("\nBackups are configured: a Google Drive token is stored.\n");
+            }
             Ok(Outcome::Done)
         }
         None => {
@@ -423,6 +433,27 @@ pub fn backup_run(ctx: &mut Ctx<'_>) -> Result<Outcome> {
             Ok(Outcome::Deferred)
         }
     }
+}
+
+/// Whether the sealed Drive token credential is on the host (a regular file; its content is
+/// never read).
+fn drive_token_stored(ctx: &Ctx<'_>) -> bool {
+    let p = ctx.paths.at(&format!(
+        "{}/drive-token.cred",
+        crate::install::paths::CREDS_DIR
+    ));
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+}
+
+/// Done-check of `backup`: skipped on a resume when it is recorded `done` and the credential
+/// exists (decision 51). A token still in memory is dropped then, so that it is not held through
+/// the long stages that follow.
+pub fn backup_check(ctx: &mut Ctx<'_>) -> Result<bool> {
+    let skip = ctx.state.is_done("backup") && drive_token_stored(ctx);
+    if skip {
+        ctx.secrets.drive_token = None;
+    }
+    Ok(skip)
 }
 
 // ----- pairing, finish ------------------------------------------------------------------------

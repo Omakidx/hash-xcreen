@@ -3,7 +3,9 @@
 //! A stage is **skipped** only when the state records it as finished *and* its done-check still
 //! passes; otherwise it converges. Three stages are never skipped on resume, because a token or a
 //! code must be fresh: `pairing-token`, `pairing` and `finish`. `setup-window`'s and `host`'s
-//! checks always send the command to privd, which converges.
+//! checks always send the command to privd, which converges. `backup` is skipped on a resume once
+//! it is recorded `done` and `drive-token.cred` exists (ipc.md decision 51): replaying it would
+//! rewrite a credential that no job has proven and spend privd's 6 an hour.
 
 pub mod creds;
 pub mod files;
@@ -193,8 +195,8 @@ pub const TABLE: &[Stage] = &[
     Stage {
         id: "backup",
         applies: all,
-        always: true,
-        check: never,
+        always: false,
+        check: setup::backup_check,
         run: setup::backup_run,
     },
     Stage {

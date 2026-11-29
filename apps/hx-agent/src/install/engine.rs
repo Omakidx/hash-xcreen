@@ -85,7 +85,8 @@ pub fn execute(ctx: &mut Ctx<'_>) -> u8 {
                     let ms = ctx.progress.elapsed_ms().saturating_sub(t0);
                     return fail(ctx, st.id, n, of, ms, &e);
                 }
-                if outcome != Outcome::Skipped && !st.always {
+                // A deferred stage (`backup` without a token) changed nothing.
+                if !matches!(outcome, Outcome::Skipped | Outcome::Deferred) && !st.always {
                     worked += 1;
                 }
                 let ms = ctx.progress.elapsed_ms().saturating_sub(t0);
