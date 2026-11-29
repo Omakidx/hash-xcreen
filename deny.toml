@@ -6,6 +6,13 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # curve25519-dalek AVX-512 backend scalar multiplication bug. The 5.x copy
+    # is on the fixed 5.1.0. The 4.1.3 copy (via ed25519-dalek 2 and spake2 0.4,
+    # which pin ^4) is only affected when built with a nightly compiler, and
+    # rust-toolchain.toml pins stable. Drop this once nothing depends on 4.x.
+    { id = "RUSTSEC-2026-0620", reason = "4.x affected only on nightly; we build on pinned stable, 5.x is on the fixed 5.1.0" },
+]
 
 [licenses]
 version = 2
