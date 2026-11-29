@@ -1810,8 +1810,60 @@ fn a_rerun_without_a_token_reports_a_stored_credential_and_only_defers_when_ther
     let mut a = ssh_args(std::path::Path::new("/nonexistent"), &[], &[]);
     a.bootstrap_dir = None;
     assert_eq!(m.install(a, Some(frames(None, None))), 0);
-    assert_eq!(m.state().unwrap().stages["backup"].state, "done");
+    // Nothing to do: the stage is skipped (not work), the run says so, and no digest is recorded.
+    assert_eq!(m.state().unwrap().stages["backup"].state, "skipped");
+    assert_eq!(m.state().unwrap().drive_token_sha256, "");
+    let said = String::from_utf8_lossy(&m.err).into_owned();
+    assert!(said.contains("Backups are configured"), "{said}");
+    assert!(
+        said.contains("already installed"),
+        "it was not counted as work: {said}"
+    );
     assert!(m.daemons.drive_tokens.is_empty(), "nothing was sent");
+    // A later --ssh run with a token runs the stage: no digest says it was this token.
+    let mut a = ssh_args(std::path::Path::new("/nonexistent"), &[], &[]);
+    a.bootstrap_dir = None;
+    assert_eq!(m.install(a, Some(frames_with_drive_token(DRIVE_TOKEN))), 0);
+    assert_eq!(m.daemons.drive_tokens.len(), 1);
+    assert_eq!(m.state().unwrap().stages["backup"].state, "done");
+    assert_eq!(m.state().unwrap().drive_token_sha256.len(), 64);
+}
+
+#[test]
+fn a_different_token_on_a_resume_runs_the_stage_and_the_same_token_skips_it() {
+    let (mut m, dir) = fresh();
+    let mut a = ssh_args(&dir, &[], &[]);
+    a.test_fail_after = Some("backup".into());
+    assert_eq!(m.install(a, Some(frames_with_drive_token(DRIVE_TOKEN))), 1);
+    privd_writes_the_credential(&m);
+    let first = m.state().unwrap().drive_token_sha256.clone();
+    assert_eq!(first.len(), 64);
+    assert!(!first.contains("FAKE"), "a digest, not the token");
+    let resume = |m: &mut Machine, token: &str| {
+        let mut a = ssh_args(std::path::Path::new("/nonexistent"), &[], &[]);
+        a.bootstrap_dir = None;
+        m.install(a, Some(frames_with_drive_token(token)))
+    };
+    // The same token: skipped, nothing sent.
+    assert_eq!(resume(&mut m, DRIVE_TOKEN), 0);
+    assert_eq!(m.daemons.drive_tokens.len(), 1);
+    assert_eq!(m.state().unwrap().drive_token_sha256, first);
+    // Another token: the stage runs, privd gets it, the digest follows.
+    let other = "1//0gFAKE-another-drive-token_99";
+    assert_eq!(resume(&mut m, other), 0);
+    assert_eq!(m.daemons.drive_tokens.len(), 2);
+    assert_eq!(m.daemons.drive_tokens[1].1, other.as_bytes());
+    assert_ne!(m.state().unwrap().drive_token_sha256, first);
+    // And that one now skips; no token at all skips too.
+    assert_eq!(resume(&mut m, other), 0);
+    assert_eq!(m.daemons.drive_tokens.len(), 2);
+    let mut a = ssh_args(std::path::Path::new("/nonexistent"), &[], &[]);
+    a.bootstrap_dir = None;
+    assert_eq!(m.install(a, Some(frames(None, None))), 0);
+    assert_eq!(m.daemons.drive_tokens.len(), 2);
+    // The state file holds the digest and never a token.
+    let state = std::fs::read_to_string(m.paths.at("/var/lib/hx/install-state.json")).unwrap();
+    assert!(!state.contains("FAKE"), "{state}");
 }
 
 #[test]

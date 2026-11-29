@@ -412,16 +412,20 @@ pub fn backup_run(ctx: &mut Ctx<'_>) -> Result<Outcome> {
             // A refusal (the sealing unit missing, a running job) fails the stage with privd's
             // error: the app asked for the token to be stored, and a resume sends it again.
             ctx.daemons.set_backup_credentials(DESKTOP_ID, &token)?;
+            // The digest of what was stored, recorded only now that privd accepted it: a resume
+            // with another token runs this stage again (decision 51).
+            ctx.state.drive_token_sha256 = crate::install::fsx::sha256_hex(&token);
             drop(token);
             Ok(Outcome::Done)
         }
         None if drive_token_stored(ctx) => {
-            // An interactive re-run: a credential is already there.
+            // A credential is already there (stored outside the installer, or by an earlier run):
+            // nothing to do, so it is not work and records no digest.
             if ctx.mode.builds_desktop() {
                 ctx.progress
                     .human_out("\nBackups are configured: a Google Drive token is stored.\n");
             }
-            Ok(Outcome::Done)
+            Ok(Outcome::Skipped)
         }
         None => {
             if ctx.mode.builds_desktop() {
@@ -445,11 +449,16 @@ fn drive_token_stored(ctx: &Ctx<'_>) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
 }
 
-/// Done-check of `backup`: skipped on a resume when it is recorded `done` and the credential
-/// exists (decision 51). A token still in memory is dropped then, so that it is not held through
-/// the long stages that follow.
+/// Done-check of `backup`: skipped on a resume when it is recorded `done`, the credential exists
+/// **and** either no token came or its SHA-256 equals the one recorded when a token was stored
+/// (decision 51); a different token runs the stage. A token still in memory is dropped when the
+/// stage is skipped, so that it is not held through the long stages that follow.
 pub fn backup_check(ctx: &mut Ctx<'_>) -> Result<bool> {
-    let skip = ctx.state.is_done("backup") && drive_token_stored(ctx);
+    let same_token = match ctx.secrets.drive_token.as_ref() {
+        None => true,
+        Some(t) => crate::install::fsx::sha256_hex(t) == ctx.state.drive_token_sha256,
+    };
+    let skip = ctx.state.is_done("backup") && drive_token_stored(ctx) && same_token;
     if skip {
         ctx.secrets.drive_token = None;
     }

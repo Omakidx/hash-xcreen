@@ -179,6 +179,11 @@ pub struct InstallState {
     /// and clears the flag; its done-check is false while this is set.
     #[serde(default)]
     pub privd_restart_needed: bool,
+    /// SHA-256 (64 hex) of the last Drive token the `backup` stage stored; empty when none was.
+    /// Written only after `SetBackupCredentials` succeeded. Safe in a root-only file: a refresh
+    /// token is long and random, so the digest does not let anyone guess it (ipc.md decision 51).
+    #[serde(default)]
+    pub drive_token_sha256: String,
     /// Results by stage id.
     pub stages: BTreeMap<String, StageRecord>,
     /// What was created.
@@ -208,6 +213,7 @@ impl InstallState {
             recipient_public_key: String::new(),
             recipient_key_id: 0,
             privd_restart_needed: false,
+            drive_token_sha256: String::new(),
             stages: BTreeMap::new(),
             created: Created::default(),
             desktop: None,
