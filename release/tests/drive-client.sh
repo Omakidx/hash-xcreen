@@ -234,6 +234,12 @@ bypass "shell: with -x" 'shell tracing' sed -e 's|^        run: sh release/drive
 bypass "sh -x" 'shell tracing' sed -e 's|^        run: sh release/drive-client.sh write drive-client.json$|        run: sh -x release/drive-client.sh write drive-client.json|' "$orig"
 bypass "bash -eux" 'shell tracing' sed -e 's|^        run: sh release/drive-client.sh write drive-client.json$|        run: bash -eux release/drive-client.sh write drive-client.json|' "$orig"
 bypass "set -o xtrace" 'shell tracing' sed -e 's|^          set -eu$|          set -o xtrace|' "$orig"
+for line in '/bin/bash -x a.sh' "bash -c 'set -x; echo hi'" "trap 'set -x' EXIT" "env -S 'bash -x'" 'export SHELLOPTS=xtrace' 'SHELLOPTS: xtrace' 'set -eo xtrace' "set	-x" 'usr/bin/env bash -eux a.sh'; do
+    bypass "tracing: $line" 'shell tracing' sed -e "s|^          set -eu\$|          $line|" "$orig"
+done
+for expr in "env['HX_DRIVE_CLIENT_ID']" 'ENV [ "HX_DRIVE_CLIENT_SECRET" ]' 'toJSON(env)' 'TOJSON( ENV )'; do
+    bypass "expression: $expr" 'as a whole' sed -e "s|^        run: sh release/drive-client.sh write drive-client.json\$|        run: echo \${{ $expr }} >x|" "$orig"
+done
 for line in 'set -xe' 'set -euxo pipefail' 'set -eu -x' 'bash -xe a.sh' 'set -o pipefail -o xtrace' 'sh -ex a.sh' 'set +e -x'; do
     bypass "tracing: $line" 'shell tracing' sed -e "s|^          set -eu\$|          $line|" "$orig"
 done

@@ -204,16 +204,19 @@ for f in "$root"/.github/workflows/*.yml "$root"/.github/workflows/*.yaml; do
     [ "$f" = "$wf" ] && continue
     dcfiles="$dcfiles $f"
 done
-trace_re='(^|[[:space:];&|(])(set|sh|bash|dash)(( +[-+][a-zA-Z]+)|( +-o +[a-z]+))* +(-[a-zA-Z]*x[a-zA-Z]*|-o +xtrace)([[:space:];&|)]|$)|shell:.*[[:space:]]-[a-zA-Z]*x'
+# The word may follow a space, ; & | ( a quote, / (/bin/bash) or = and is followed by the same set or
+# the end of the line; blanks are spaces or tabs. The word `xtrace` is refused anywhere (SHELLOPTS,
+# `set -eo xtrace`, an env entry), whatever the case.
+trace_re="(^|[[:space:];&|('\"/=])(set|sh|bash|dash)(([[:space:]]+[-+][a-zA-Z]+)|([[:space:]]+-o[[:space:]]+[a-z]+))*[[:space:]]+(-[a-zA-Z]*x[a-zA-Z]*|-o[[:space:]]+xtrace)([[:space:];&|)'\"]|\$)|shell:.*[[:space:]]-[a-zA-Z]*x"
 for f in $dcfiles; do
     n=$(basename "$f")
     code=$(grep -v '^[[:space:]]*#' "$f" | sed -E 's/(^|[[:space:]])(-s|--shell)[ =]+(sh|bash|dash)([[:space:]]|$)/\1\4/g' || true)
-    if printf '%s\n' "$code" | grep -Eq "$trace_re"; then
+    if printf '%s\n' "$code" | grep -Eq "$trace_re" || printf '%s\n' "$code" | grep -Eiq 'xtrace'; then
         bad "$n turns on shell tracing (-x or xtrace): the OAuth client could be echoed"
     else
         good "$n has no shell tracing"
     fi
-    if printf '%s\n' "$code" | grep -Eiq 'vars[[:space:]]*\[|tojson[[:space:]]*\([[:space:]]*vars|\$\{\{[^}]*env\.hx_drive_client'; then
+    if printf '%s\n' "$code" | grep -Eiq 'vars[[:space:]]*\[|tojson[[:space:]]*\([[:space:]]*vars|\$\{\{[^}]*env\.hx_drive_client|\$\{\{[^}]*env[[:space:]]*\[|\$\{\{[^}]*tojson[[:space:]]*\([[:space:]]*env'; then
         bad "$n reads the repository variables as a whole (vars[...] or toJSON(vars)) or an env.HX_DRIVE_CLIENT_* expression: the OAuth client could be put into text"
     else
         good "$n does not dump the repository variables"
