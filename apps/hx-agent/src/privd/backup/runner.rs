@@ -243,6 +243,9 @@ struct Inner<H: BackupHost, E: BackupEnv> {
     /// privd started with `drive-token.cred.old` present). Admission retries the stop and refuses
     /// the job while it fails; `.old` and `DRIVE_RECONNECT` are untouched while it is set.
     helper_stale: AtomicBool,
+    /// Serialises the stale check and the stop at admission, so that admissions arriving together
+    /// stop the helper once and the others see the flag cleared (decision 52).
+    helper_gate: tokio::sync::Mutex<()>,
     budget: Arc<Semaphore>,
     active: Mutex<HashMap<String, Active>>,
     last: Mutex<HashMap<String, JobStatus>>,
@@ -462,6 +465,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
                 dirs,
                 slots: SlotTable::default(),
                 helper_stale: AtomicBool::new(stale),
+                helper_gate: tokio::sync::Mutex::new(()),
                 budget: Arc::new(Semaphore::new(RELAY_FRAME_SLOTS)),
                 active: Mutex::new(HashMap::new()),
                 last: Mutex::new(HashMap::new()),
@@ -1199,8 +1203,12 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         }
         // A helper that may hold the previous token is stopped first; if it cannot be, the job is
         // refused rather than served on a token that `SetBackupCredentials` replaced.
-        if i.helper_stale.load(Ordering::SeqCst) && self.stop_drive_helper().await.is_err() {
-            return Err(StartError::HelperStale);
+        if i.helper_stale.load(Ordering::SeqCst) {
+            // One admission at a time stops it; the flag is read again once the gate is ours.
+            let _gate = i.helper_gate.lock().await;
+            if i.helper_stale.load(Ordering::SeqCst) && self.stop_drive_helper().await.is_err() {
+                return Err(StartError::HelperStale);
+            }
         }
         if kind == JobKind::Backup {
             match i.host.pool_space() {

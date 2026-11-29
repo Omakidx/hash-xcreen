@@ -168,6 +168,7 @@ pub struct Daemon<T: Transport + Clone + 'static> {
     pub(crate) nonces: NonceStore,
     /// Test hook: make the directory sync after the credential's rename fail
     /// (`Daemon::set_dir_sync_fault`; always false in production).
+    #[cfg(any(test, feature = "test-support"))]
     dir_sync_fault: std::sync::atomic::AtomicBool,
     pub(crate) locks: Locks,
     pub(crate) catalog: Catalog,
@@ -269,6 +270,7 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
             pepper,
             recipient,
             nonces: NonceStore::new(Arc::new(SystemMono::new())),
+            #[cfg(any(test, feature = "test-support"))]
             dir_sync_fault: std::sync::atomic::AtomicBool::new(false),
             locks: Locks::new(),
             catalog,
@@ -717,9 +719,22 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
         }
     }
 
+    /// How many commands wait for the lock of desktop `id` (tests prove a command is waiting).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn desktop_lock_waiters(&self, id: &str) -> usize {
+        self.locks.waiters(LockKey::Desktop(id))
+    }
+
     /// Whether the injected directory-sync failure is on (see [`Daemon::set_dir_sync_fault`]).
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn dir_sync_fault(&self) -> bool {
         self.dir_sync_fault.load(Ordering::SeqCst)
+    }
+
+    /// Production has no such fault: the constant `false`, no flag is read.
+    #[cfg(not(any(test, feature = "test-support")))]
+    pub(crate) fn dir_sync_fault(&self) -> bool {
+        false
     }
 
     /// Makes the directory sync that follows the credential's rename fail, to test that it is a

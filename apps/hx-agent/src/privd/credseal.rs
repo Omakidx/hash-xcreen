@@ -195,12 +195,22 @@ pub fn validate_answer(answer: &[u8], forbidden: &[&[u8]]) -> Result<(), &'stati
     }
     // Base64 text may be wrapped and newline-terminated: CR and LF are ignored wherever they are,
     // and spaces or tabs around it. Spaces inside are not (a message of plain words would pass).
-    let candidate: Vec<u8> = answer
-        .iter()
-        .copied()
-        .filter(|b| !matches!(b, b'\r' | b'\n'))
-        .collect();
+    // Allocated once at the answer's length, so nothing is reallocated and wiped on drop.
+    let mut candidate = Zeroizing::new(Vec::with_capacity(answer.len()));
+    candidate.extend(
+        answer
+            .iter()
+            .copied()
+            .filter(|b| !matches!(b, b'\r' | b'\n')),
+    );
+    // A token echoed across lines is found here, not in the raw answer or its decoding.
+    if contains_any(&candidate, forbidden) {
+        return Err("the answer contains the plaintext");
+    }
     let text = candidate.trim_ascii();
+    if mixes_base64_alphabets(text) {
+        return Err("the answer mixes base64 alphabets");
+    }
     if let Some(decoded) = base64_decode(text) {
         let decoded = Zeroizing::new(decoded);
         // The decoding is judged like a binary answer, and may not hold the plaintext either.
@@ -210,6 +220,19 @@ pub fn validate_answer(answer: &[u8], forbidden: &[&[u8]]) -> Result<(), &'stati
         return plausible_binary(&decoded);
     }
     plausible_binary(answer)
+}
+
+/// Whether `text` is made only of base64 characters of **both** alphabets, that is, has `+` or `/`
+/// (standard) and `-` or `_` (URL-safe) together. Real base64 uses one alphabet; a token such as a
+/// Google refresh token (`1//0g...-...`) mixes them, so an echo of one is not taken for base64.
+fn mixes_base64_alphabets(text: &[u8]) -> bool {
+    let all_base64 = !text.is_empty()
+        && text
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='));
+    all_base64
+        && text.iter().any(|b| matches!(b, b'+' | b'/'))
+        && text.iter().any(|b| matches!(b, b'-' | b'_'))
 }
 
 /// Whether `haystack` contains any (non-empty) needle.
@@ -391,6 +414,44 @@ mod tests {
         let flat = b64(&b);
         let wrapped: Vec<u8> = flat.chunks(60).flat_map(|c| [c, b"\n"].concat()).collect();
         assert!(validate_answer(&wrapped, &[secret]).is_err());
+    }
+
+    #[test]
+    fn a_token_echoed_across_lines_and_a_mixed_alphabet_answer_are_refused() {
+        // A base64-only token, split by a line break: the raw bytes and the decoding do not hold
+        // it, the cleaned text does.
+        let token = b"AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz0123";
+        let split = [&token[..20], b"\n", &token[20..], b"\n"].concat();
+        assert_eq!(
+            validate_answer(&split, &[token]),
+            Err("the answer contains the plaintext")
+        );
+        let crlf = [&token[..33], b"\r\n", &token[33..]].concat();
+        assert_eq!(
+            validate_answer(&crlf, &[token]),
+            Err("the answer contains the plaintext")
+        );
+        // A Google-style token (both `/` and `-`/`_`) split over lines is found the same way.
+        let google = b"1//0gFAKE-refresh_token-with-both-alphabets-0123456789-ABCDEFGHIJKLMNOP";
+        let split = [&google[..30], b"\n", &google[30..]].concat();
+        assert!(validate_answer(&split, &[google]).is_err());
+        // An answer that mixes the two alphabets is not base64, whatever else it holds.
+        let mixed = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/-_ABCDEFGH";
+        assert_eq!(
+            validate_answer(mixed, &[]),
+            Err("the answer mixes base64 alphabets")
+        );
+        // One alphabet at a time is fine (URL-safe here).
+        let url: Vec<u8> = b64(&binary(300))
+            .iter()
+            .filter(|b| **b != b'=')
+            .map(|b| match b {
+                b'+' => b'-',
+                b'/' => b'_',
+                x => *x,
+            })
+            .collect();
+        assert_eq!(validate_answer(&url, &[b"x1"]), Ok(()));
     }
 
     #[test]

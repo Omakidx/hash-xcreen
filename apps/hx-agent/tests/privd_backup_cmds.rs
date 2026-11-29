@@ -629,6 +629,7 @@ async fn a_helper_that_may_hold_the_old_token_is_stopped_before_a_job_and_never_
     let e = err_of(run(&rig, gw()).await);
     assert_eq!(e.code, ErrorCode::Unavailable, "{e:?}");
     assert!(e.retryable);
+    assert_eq!(e.retry_after_ms, 5_000);
     assert_eq!(
         rig.host.count("stop_drive_service"),
         stops + 1,
@@ -650,6 +651,43 @@ async fn a_helper_that_may_hold_the_old_token_is_stopped_before_a_job_and_never_
     finished(&rig, rpb::JobKind::Backup).await;
     assert!(!rig.runner.helper_may_be_stale());
     assert!(!old.exists(), "proven by an OpenRepo on a fresh helper");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admissions_that_arrive_together_while_the_helper_is_stale_stop_it_once() {
+    // Decision 52: the stale check and the stop run under one mutex.
+    let rig = Rig::ready_with(&["main", "two"]).await;
+    rig.host.fail_always(
+        "stop_drive_service",
+        HostError::Failed("systemctl stop failed".into()),
+    );
+    assert!(rig.runner.stop_drive_helper().await.is_err());
+    rig.host.clear_failure("stop_drive_service");
+    // A slow stop, so that both admissions are inside the check at the same time.
+    rig.host.set_stop_delay_ms(300);
+    rig.worker(backup_ok);
+    let before = rig.host.drive_stops();
+    let (mut c1, mut c2) = (gw(), gw());
+    let (a, b) = tokio::join!(
+        cmds::backup_run(&rig.runner, &mut c1, run_req("main")),
+        cmds::backup_run(&rig.runner, &mut c2, run_req("two")),
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(rig.host.drive_stops(), before + 1, "exactly one stop");
+    assert!(!rig.runner.helper_may_be_stale());
+    rig.until("both jobs to finish", || {
+        rig.runner
+            .history("main")
+            .of_kind(rpb::JobKind::Backup)
+            .is_some()
+            && rig
+                .runner
+                .history("two")
+                .of_kind(rpb::JobKind::Backup)
+                .is_some()
+    })
+    .await;
 }
 
 // ----- BackupCancel ---------------------------------------------------------------------------

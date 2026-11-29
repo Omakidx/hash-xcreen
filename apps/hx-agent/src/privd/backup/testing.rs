@@ -150,6 +150,7 @@ struct HostState {
     fail: BTreeMap<String, HostError>,
     sticky: BTreeMap<String, (Option<String>, HostError)>,
     delete_delay_ms: u64,
+    stop_delay_ms: u64,
     fail_targets_once: bool,
     drive_stops: usize,
     pool: Option<(u64, u64)>,
@@ -247,6 +248,11 @@ impl FakeHost {
     /// Makes the next `list_restore_targets` fail, once.
     pub fn fail_target_listing_once(&self) {
         lock(&self.state).fail_targets_once = true;
+    }
+
+    /// Makes `stop_drive_service` take this long (so that concurrent admissions interleave).
+    pub fn set_stop_delay_ms(&self, ms: u64) {
+        lock(&self.state).stop_delay_ms = ms;
     }
 
     /// Makes `delete_snapshot` take this long (so that concurrent callers interleave).
@@ -534,6 +540,10 @@ impl BackupHost for Arc<FakeHost> {
     }
 
     async fn stop_drive_service(&self) -> Result<(), HostError> {
+        let delay = lock(&self.state).stop_delay_ms;
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
         self.step("stop_drive_service".into(), "stop_drive_service")?;
         lock(&self.state).drive_stops += 1;
         Ok(())

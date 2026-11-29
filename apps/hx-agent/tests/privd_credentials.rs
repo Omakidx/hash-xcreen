@@ -1262,7 +1262,17 @@ async fn a_second_set_waits_for_the_desktop_lock_and_then_runs() {
         ctx.secrets = vec![Some(Secret::new(TOKEN.to_vec()))];
         d.handle(plain_request("main", TOKEN.len()), ctx).await
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Proof that the second call is waiting on the desktop lock: the lock reports one waiter. No
+    // fixed sleep decides it; the loop ends when the waiter appears (or fails at 30 s).
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while r.h.daemon.desktop_lock_waiters("main") != 1 {
+        assert!(std::time::Instant::now() < until, "the call never waited");
+        assert!(
+            !task.is_finished(),
+            "it must not finish while the lock is held"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert!(!task.is_finished(), "it waits for the lock");
     assert!(!r.cred().exists() && r.seal.plaintexts().is_empty());
     drop(held);
