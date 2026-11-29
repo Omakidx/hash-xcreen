@@ -14,10 +14,11 @@ use super::commands::{
 };
 use super::pb::{self, SecretKind, request::Command};
 use super::{
-    JOB_ID_LEN, MAC_LEN, MAX_BACKUP_TEXT_LEN, MAX_ERROR_MESSAGE_LEN, MAX_LAST_JOBS,
-    MAX_LIST_BACKUPS, MAX_PASSWORD_BYTES, MAX_PROGRESS_STEP_LEN, MAX_SECRET_BYTES,
-    MAX_SECRET_SLOTS, MAX_SOFTWARE_LEN, MAX_UNINSTALL_ITEMS, MAX_UNINSTALL_TEXT_LEN, MAX_WATCH_S,
-    SNAPSHOT_ID_LEN, Side, UPLOAD_NONCE_LEN,
+    DRIVE_TOKEN_MAX_LEN, DRIVE_TOKEN_MIN_LEN, JOB_ID_LEN, MAC_LEN, MAX_BACKUP_TEXT_LEN,
+    MAX_ERROR_MESSAGE_LEN, MAX_LAST_JOBS, MAX_LIST_BACKUPS, MAX_PASSWORD_BYTES,
+    MAX_PROGRESS_STEP_LEN, MAX_REMOVE_KEY_IDS, MAX_SECRET_BYTES, MAX_SECRET_SLOTS,
+    MAX_SOFTWARE_LEN, MAX_UNINSTALL_ITEMS, MAX_UNINSTALL_TEXT_LEN, MAX_WATCH_S, RECOVERY_BOX_LEN,
+    RUSTIC_KEY_ID_LEN, SEALED_OVERHEAD, SNAPSHOT_ID_LEN, Side, UPLOAD_NONCE_LEN, X25519_KEY_LEN,
 };
 use crate::error::FrameError;
 use crate::secret::Secret;
@@ -108,6 +109,24 @@ fn validate_response(r: &pb::Response) -> Check {
                 )?;
             }
             Ok(())
+        }
+        Some(R::BeginSecretUpload(r)) => require(
+            r.upload_nonce.len() == UPLOAD_NONCE_LEN,
+            "begin_secret_upload.upload_nonce",
+        ),
+        Some(R::GenerateRecoveryKey(r)) => {
+            require(r.job_id.len() == JOB_ID_LEN, "generate_recovery_key.job_id")?;
+            known::<pb::BackupJobKind>(r.kind, "generate_recovery_key.kind")
+        }
+        Some(R::GetRecoveryKeyBox(r)) => {
+            require(
+                r.key_id.len() == RUSTIC_KEY_ID_LEN,
+                "get_recovery_key_box.key_id",
+            )?;
+            require(
+                r.sealed.len() == RECOVERY_BOX_LEN,
+                "get_recovery_key_box.sealed",
+            )
         }
         Some(R::BackupRun(r)) => require(r.job_id.len() == JOB_ID_LEN, "backup_run.job_id"),
         Some(R::VerifyBackup(r)) => require(r.job_id.len() == JOB_ID_LEN, "verify_backup.job_id"),
@@ -228,6 +247,9 @@ fn desktop_id(cmd: &Command) -> Option<&str> {
         Command::RestartSession(r) => &r.desktop_id,
         Command::DestroyDesktop(r) => &r.desktop_id,
         Command::BeginSecretUpload(r) => &r.desktop_id,
+        Command::SetBackupCredentials(r) => &r.desktop_id,
+        Command::GenerateRecoveryKey(r) => &r.desktop_id,
+        Command::GetRecoveryKeyBox(r) => &r.desktop_id,
         Command::BackupRun(r) => &r.desktop_id,
         Command::BackupCancel(r) => &r.desktop_id,
         Command::BackupStatus(r) => &r.desktop_id,
@@ -293,9 +315,10 @@ fn validate_arguments(cmd: &Command) -> Check {
             "uninstall.confirm_destroy",
         ),
         Command::ResetLockout(r) => known::<pb::LockoutPurpose>(r.purpose, "reset_lockout.purpose"),
-        Command::EnrolOwnerKey(r) => {
-            require(r.public_key.len() == 32, "enrol_owner_key.public_key")
-        }
+        Command::EnrolOwnerKey(r) => require(
+            r.public_key.len() == X25519_KEY_LEN,
+            "enrol_owner_key.public_key",
+        ),
         Command::PepperVerify(r) => {
             known::<pb::LockoutPurpose>(r.purpose, "pepper_verify.purpose")?;
             require(
@@ -312,13 +335,29 @@ fn validate_arguments(cmd: &Command) -> Check {
                 "record_event.device_id",
             )
         }
+        // The nonce for RECOVERY_KEY is added with 2C (docs/ipc.md section 6.14).
         Command::BeginSecretUpload(r) => require(
-            matches!(
-                SecretKind::try_from(r.kind),
-                Ok(SecretKind::DriveToken | SecretKind::BackupKey)
-            ),
+            SecretKind::try_from(r.kind) == Ok(SecretKind::DriveToken),
             "begin_secret_upload.kind",
         ),
+        Command::GenerateRecoveryKey(r) => {
+            require(
+                r.recipient_public_key
+                    .as_ref()
+                    .is_none_or(|k| k.len() == X25519_KEY_LEN),
+                "generate_recovery_key.recipient_public_key",
+            )?;
+            require(
+                r.remove_key_ids.len() <= MAX_REMOVE_KEY_IDS
+                    && r.remove_key_ids
+                        .iter()
+                        .all(|k| k.len() == RUSTIC_KEY_ID_LEN),
+                "generate_recovery_key.remove_key_ids",
+            )
+        }
+        Command::GetRecoveryKeyBox(r) => {
+            require(r.job_id.len() == JOB_ID_LEN, "get_recovery_key_box.job_id")
+        }
         Command::BackupCancel(r) => require(
             r.job_id.is_empty() || r.job_id.len() == JOB_ID_LEN,
             "backup_cancel.job_id",
@@ -429,7 +468,9 @@ fn expected_slots(cmd: &Command) -> (&'static [SecretKind], usize) {
             (&[SecretKind::UserPassword, SecretKind::CurrentPassword], 1)
         }
         Command::PepperVerify(_) | Command::PepperEnrol(_) => (&[SecretKind::MacInput], 1),
-        Command::SetBackupCredentials(_) => (&[SecretKind::DriveToken, SecretKind::BackupKey], 0),
+        // One slot, sealed or (Admin only, decided by privd) plain; the withdrawn BACKUP_KEY has
+        // no command, and RECOVERY_KEY none before 2C.
+        Command::SetBackupCredentials(_) => (&[SecretKind::DriveToken], 1),
         _ => (&[], 0),
     }
 }
@@ -471,10 +512,23 @@ fn validate_slot(s: &pb::SecretSlot) -> Check {
             require(len <= MAX_PASSWORD_BYTES, "secret_slots.length")?
         }
         (SecretKind::MacInput, false) => require(len == MAC_LEN, "secret_slots.length")?,
-        (SecretKind::UserPassword, true)
-        | (SecretKind::DriveToken, true)
-        | (SecretKind::BackupKey, true) => require(len <= MAX_SECRET_BYTES, "secret_slots.length")?,
-        // CurrentPassword and MacInput are plain only; DriveToken and BackupKey sealed only.
+        (SecretKind::UserPassword, true) => {
+            require(len <= MAX_SECRET_BYTES, "secret_slots.length")?
+        }
+        // A plain DRIVE_TOKEN is the Admin exception of section 5.2 (decision 31): which role
+        // sends it is checked by `commands::gateway_denied`, not here.
+        (SecretKind::DriveToken, false) => require(
+            (DRIVE_TOKEN_MIN_LEN..=DRIVE_TOKEN_MAX_LEN).contains(&len),
+            "secret_slots.length",
+        )?,
+        // A sealed box is `enc` (32) + `not_after` (8) + the value + the tag (16).
+        (SecretKind::DriveToken | SecretKind::RecoveryKey, true) => require(
+            (SEALED_OVERHEAD + DRIVE_TOKEN_MIN_LEN..=SEALED_OVERHEAD + DRIVE_TOKEN_MAX_LEN)
+                .contains(&len),
+            "secret_slots.length",
+        )?,
+        // CurrentPassword and MacInput are plain only; RECOVERY_KEY is sealed only; BACKUP_KEY
+        // was withdrawn in v0.5 and is refused in both forms.
         _ => return invalid("secret_slots.sealed"),
     }
     if s.sealed {
@@ -483,7 +537,8 @@ fn validate_slot(s: &pb::SecretSlot) -> Check {
             "secret_slots.upload_nonce",
         )
     } else {
-        require(s.upload_nonce.is_empty(), "secret_slots.upload_nonce")
+        require(s.upload_nonce.is_empty(), "secret_slots.upload_nonce")?;
+        require(s.signer_key_id == 0, "secret_slots.signer_key_id")
     }
 }
 
@@ -501,6 +556,18 @@ pub fn check_secret_against_slot(slot: &pb::SecretSlot, secret: &Secret) -> Chec
             SecretKind::try_from(slot.kind),
             Ok(SecretKind::UserPassword | SecretKind::CurrentPassword)
         );
+    let plain_drive_token =
+        !slot.sealed && SecretKind::try_from(slot.kind) == Ok(SecretKind::DriveToken);
+    if plain_drive_token {
+        // The refresh token rule of docs/ipc.md section 29 b: privd builds the credential's JSON
+        // around these bytes by hand, so nothing that needs escaping may get in.
+        require(
+            secret.expose().iter().all(
+                |b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'~' | b'/' | b'+' | b'=' | b'-'),
+            ),
+            "secret: forbidden character",
+        )?;
+    }
     if plain_password {
         require(
             !secret

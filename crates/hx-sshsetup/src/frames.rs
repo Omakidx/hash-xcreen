@@ -114,7 +114,7 @@ impl Secrets {
         Ok(self)
     }
 
-    /// The owner public key to enrol (Ed25519, 32 bytes).
+    /// The owner public key to enrol (an X25519 public key, 32 bytes: HPKE needs a Diffie-Hellman key, docs/ipc.md §5.2).
     pub fn with_owner_key(mut self, key: [u8; 32]) -> Self {
         self.owner_key = Some(key);
         self
