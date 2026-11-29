@@ -150,6 +150,7 @@ jobs:
           sh release/tests/gate-image-keys.sh
           sh release/tests/gate-pinning.sh
           sh release/tests/gate-isolation.sh
+          sh release/tests/drive-client.sh
       - name: Release gate offline checks (pinning, job isolation) over every workflow
         run: sh release/gate.sh --dry-run
       - name: Signature KATs under posh (strict POSIX)
