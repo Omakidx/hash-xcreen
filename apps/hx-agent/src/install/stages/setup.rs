@@ -400,10 +400,29 @@ pub fn owner_key_run(ctx: &mut Ctx<'_>) -> Result<Outcome> {
     }
 }
 
-/// The backup schedule is recorded in the options; the stage is `deferred` (Phase 2:
-/// `SetBackupSchedule` is `UNIMPLEMENTED`).
-pub fn backup_run(_ctx: &mut Ctx<'_>) -> Result<Outcome> {
-    Ok(Outcome::Deferred)
+/// The Drive token, when the app sent one (stdin record 5, `--ssh`): `SetBackupCredentials` for the
+/// desktop `main` as Admin with the plain token (ipc.md 5.2, 5.4; decision 51). Without one the
+/// stage is `deferred`: backups are not configured, and the operator is told how to set them up.
+/// The backup schedule (`--backup`) is only recorded in the options (Phase 2: `SetBackupSchedule`
+/// is `UNIMPLEMENTED`).
+pub fn backup_run(ctx: &mut Ctx<'_>) -> Result<Outcome> {
+    match ctx.secrets.drive_token.as_ref() {
+        Some(token) => {
+            // A refusal (the sealing unit missing, a running job) fails the stage with privd's
+            // error: the app asked for the token to be stored, and a resume sends it again.
+            ctx.daemons.set_backup_credentials(DESKTOP_ID, token)?;
+            Ok(Outcome::Done)
+        }
+        None => {
+            if ctx.mode.builds_desktop() {
+                ctx.progress.human_out(
+                    "\nBackups are not set up: no Google Drive token was given. \
+                     Store one with: sudo hx-agent backup drive-token\n",
+                );
+            }
+            Ok(Outcome::Deferred)
+        }
+    }
 }
 
 // ----- pairing, finish ------------------------------------------------------------------------

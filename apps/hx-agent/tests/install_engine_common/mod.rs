@@ -153,6 +153,16 @@ pub fn frames(token: Option<&str>, owner_key: Option<[u8; 32]>) -> Frames {
     read_frames(&mut Cursor::new(s), true).unwrap()
 }
 
+/// [`frames`] with the Drive token (record 5) as well.
+pub fn frames_with_drive_token(drive_token: &str) -> Frames {
+    let mut s = b"HXI1".to_vec();
+    s.extend(rec(1, PASSWORD.as_bytes()));
+    s.extend(rec(2, PIN.as_bytes()));
+    s.extend(rec(5, drive_token.as_bytes()));
+    s.extend(rec(0, b""));
+    read_frames(&mut Cursor::new(s), true).unwrap()
+}
+
 /// A full `--ssh` install on `m`; returns the exit code.
 pub fn full_install(m: &mut Machine, dir: &std::path::Path) -> u8 {
     m.install(ssh_args(dir, &[], &[]), Some(frames(None, None)))
