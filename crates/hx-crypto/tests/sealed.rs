@@ -3,9 +3,9 @@
 //! public keys are refused.
 
 use hx_crypto::sealed::{
-    BOX_OVERHEAD, NONCE_LEN, OwnerPublicKey, OwnerSecretKey, RUSTIC_KEY_ID_LEN, RecipientPublicKey,
-    RecipientSecretKey, SealedError, SealedKind, open_recovery_key, open_secret, seal_recovery_key,
-    seal_secret,
+    BOX_OVERHEAD, JOB_ID_LEN, NONCE_LEN, OwnerPublicKey, OwnerSecretKey, RUSTIC_KEY_ID_LEN,
+    RecipientPublicKey, RecipientSecretKey, SealedError, SealedKind, open_recovery_key,
+    open_secret, seal_recovery_key, seal_secret,
 };
 use proptest::prelude::*;
 
@@ -124,29 +124,36 @@ proptest! {
     }
 
     #[test]
-    fn recovery_box_binds_desktop_key_id_and_recipient(
+    fn recovery_box_binds_desktop_job_key_id_sender_and_owner(
         desktop in desktop_id(),
         other_desktop in desktop_id(),
+        job in any::<[u8; JOB_ID_LEN]>(),
         key_id in any::<[u8; RUSTIC_KEY_ID_LEN]>(),
         key in proptest::collection::vec(any::<u8>(), 1..64),
         flip in any::<prop::sample::Index>(),
     ) {
-        let owner = OwnerSecretKey::generate().unwrap();
-        let boxed = seal_recovery_key(&owner.public_key(), &desktop, &key_id, &key).unwrap();
-        let opened = open_recovery_key(&owner, &desktop, &key_id, &boxed).unwrap();
+        let p = parties();
+        let boxed = seal_recovery_key(&p.recip_sk, &p.owner_pk, &desktop, &job, &key_id, &key).unwrap();
+        let opened = open_recovery_key(&p.owner_sk, &p.recip_pk, &desktop, &job, &key_id, &boxed).unwrap();
         prop_assert_eq!(&opened[..], &key[..]);
         if other_desktop != desktop {
-            prop_assert!(open_recovery_key(&owner, &other_desktop, &key_id, &boxed).is_err());
+            prop_assert!(open_recovery_key(&p.owner_sk, &p.recip_pk, &other_desktop, &job, &key_id, &boxed).is_err());
         }
+        let mut other_job = job;
+        other_job[0] ^= 1;
+        prop_assert!(open_recovery_key(&p.owner_sk, &p.recip_pk, &desktop, &other_job, &key_id, &boxed).is_err());
         let mut other_id = key_id;
         other_id[31] ^= 1;
-        prop_assert!(open_recovery_key(&owner, &desktop, &other_id, &boxed).is_err());
+        prop_assert!(open_recovery_key(&p.owner_sk, &p.recip_pk, &desktop, &job, &other_id, &boxed).is_err());
+        // Another sender: the pinned privd key must be the one that sealed it.
+        let other_sender = RecipientSecretKey::generate().unwrap().public_key();
+        prop_assert!(open_recovery_key(&p.owner_sk, &other_sender, &desktop, &job, &key_id, &boxed).is_err());
         let stranger = OwnerSecretKey::generate().unwrap();
-        prop_assert!(open_recovery_key(&stranger, &desktop, &key_id, &boxed).is_err());
+        prop_assert!(open_recovery_key(&stranger, &p.recip_pk, &desktop, &job, &key_id, &boxed).is_err());
         let mut bad = boxed.clone();
         let i = flip.index(bad.len());
         bad[i] ^= 1;
-        prop_assert!(open_recovery_key(&owner, &desktop, &key_id, &bad).is_err());
+        prop_assert!(open_recovery_key(&p.owner_sk, &p.recip_pk, &desktop, &job, &key_id, &bad).is_err());
     }
 
     #[test]
@@ -159,12 +166,18 @@ proptest! {
     }
 
     #[test]
-    fn a_public_key_is_a_low_order_point_only_when_dh_is_zero(bytes in any::<[u8; 32]>()) {
-        // Random 32-byte strings are valid public keys except with negligible probability; the
-        // parse must never panic and must agree between the two key types.
-        let a = OwnerPublicKey::from_bytes(&bytes).map(|k| *k.as_bytes());
-        let b = RecipientPublicKey::from_bytes(&bytes).map(|k| *k.as_bytes());
-        prop_assert_eq!(a, b);
+    fn ordinary_public_keys_are_accepted(mut bytes in any::<[u8; 32]>()) {
+        // A random canonical string is a valid public key except with negligible probability
+        // (a low-order point or u >= p): the parse accepts it, for both key types, so the
+        // refusals above are not vacuous.
+        bytes[31] &= 0x7f;
+        prop_assume!(!(bytes[31] == 0x7f && bytes[1..31].iter().all(|&b| b == 0xff)));
+        prop_assert!(OwnerPublicKey::from_bytes(&bytes).is_ok());
+        prop_assert!(RecipientPublicKey::from_bytes(&bytes).is_ok());
+        // The same key with bit 255 set is a different, non-canonical encoding: refused.
+        let mut high = bytes;
+        high[31] |= 0x80;
+        prop_assert_eq!(OwnerPublicKey::from_bytes(&high), Err(SealedError::InvalidKey));
     }
 }
 
@@ -200,26 +213,82 @@ fn low_order_keys_are_refused_everywhere() {
 fn errors_and_debug_output_reveal_nothing() {
     let p = parties();
     let secret = b"super-secret-refresh-token";
+    let nonce = [7; NONCE_LEN];
     let boxed = seal_secret(
         &p.owner_sk,
         &p.recip_pk,
         "main",
         SealedKind::DriveToken,
-        &[7; NONCE_LEN],
+        &nonce,
         5,
         secret,
     )
     .unwrap();
-    for e in [
-        SealedError::InvalidKey,
-        SealedError::LowOrderKey,
-        SealedError::Malformed,
-        SealedError::Rejected,
-        SealedError::Expired,
+    // Real errors from real failing opens, and every other variant.
+    let mut errors = vec![
+        open_secret(
+            &p.recip_sk,
+            &p.owner_pk,
+            "other",
+            SealedKind::DriveToken,
+            &nonce,
+            &boxed,
+            0,
+        )
+        .unwrap_err(),
+        open_secret(
+            &p.recip_sk,
+            &p.owner_pk,
+            "main",
+            SealedKind::DriveToken,
+            &nonce,
+            &boxed,
+            6,
+        )
+        .unwrap_err(),
+        open_secret(
+            &p.recip_sk,
+            &p.owner_pk,
+            "main",
+            SealedKind::DriveToken,
+            &nonce,
+            &boxed[..10],
+            0,
+        )
+        .unwrap_err(),
+        OwnerPublicKey::from_bytes(&[0; 32]).unwrap_err(),
+        OwnerPublicKey::from_bytes(&[1; 7]).unwrap_err(),
         SealedError::Random,
+    ];
+    errors.dedup();
+    assert!(errors.len() >= 5);
+    let owner_hex: String = p
+        .owner_sk
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let recip_hex: String = p
+        .recip_sk
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut text = String::new();
+    for e in &errors {
+        text.push_str(&format!("{e} {e:?} "));
+    }
+    text.push_str(&format!(
+        "{:?} {:?} {:?} {:?}",
+        p.owner_sk, p.recip_sk, p.owner_pk, p.recip_pk
+    ));
+    for leaked in [
+        "super-secret",
+        owner_hex.as_str(),
+        recip_hex.as_str(),
+        "[7, 7",
     ] {
-        let text = format!("{e} {e:?}");
-        assert!(!text.contains("super-secret"));
+        assert!(!text.contains(leaked), "{leaked}");
     }
     assert!(
         !boxed.windows(secret.len()).any(|w| w == secret),

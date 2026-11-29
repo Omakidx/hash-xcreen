@@ -9,13 +9,17 @@
 //!   `upload_nonce` (16 bytes); the plaintext is `not_after_unix_s` (**u64, big-endian**) ‖
 //!   value. The box is `enc` (32 bytes) ‖ ciphertext ‖ tag (16 bytes), i.e. `56 + len(value)`
 //!   bytes. An expired box is refused only after it has authenticated.
-//! * **The recovery key sent back** ([`seal_recovery_key`] / [`open_recovery_key`]): *base mode*
-//!   to the owner public key. `info` is [`INFO_RECOVERY`]; `aad` is `len(desktop_id)` (u8) ‖
-//!   `desktop_id` ‖ the 32-byte rustic key id; the plaintext is the key itself.
+//! * **The recovery key sent back** ([`seal_recovery_key`] / [`open_recovery_key`]): *Auth mode*
+//!   again, with **privd's recipient key as the sender** and the owner public key as the
+//!   recipient, so that only privd can make a box and the owner can tell it was privd. `info` is
+//!   [`INFO_RECOVERY`]; `aad` is `len(desktop_id)` (u8) ‖ `desktop_id` ‖ the 16-byte job id ‖ the
+//!   32-byte rustic key id; the plaintext is the key itself (no timestamp). The box is `enc` ‖
+//!   ciphertext ‖ tag.
 //!
 //! Keys are X25519. Secret halves are [`Zeroizing`]-backed, not `Clone`, and print nothing in
-//! `Debug`. A public key that is a low-order point (every Diffie-Hellman result with it is all
-//! zero) is refused when it is parsed. Failures are fixed, non-revealing [`SealedError`]
+//! `Debug`. A public key that is not a canonical encoding (bit 255 set, or `u` not below
+//! 2^255 - 19) or that is a low-order point (every Diffie-Hellman result with it is all zero) is
+//! refused when it is parsed. Failures are fixed, non-revealing [`SealedError`]
 //! variants: every way an authenticated open can fail is [`SealedError::Rejected`].
 //!
 //! The module is small on purpose: `hx-agent` depends on this crate and must stay free of heavy
@@ -54,8 +58,13 @@ pub const RECOVERY_BOX_OVERHEAD: usize = KEY_LEN + TAG_LEN;
 pub const MAX_BOX_LEN: usize = 8_182;
 /// `info` of [`seal_secret`] boxes.
 pub const INFO_SECRET: &[u8] = b"hx-privd-secret/v2";
-/// `info` of [`seal_recovery_key`] boxes.
-pub const INFO_RECOVERY: &[u8] = b"hx-recovery-key/v1";
+/// `info` of [`seal_recovery_key`] boxes (v2: Auth mode, privd as the sender, the job id bound).
+pub const INFO_RECOVERY: &[u8] = b"hx-recovery-key/v2";
+/// Length of the job id bound into a recovery key box.
+pub const JOB_ID_LEN: usize = 16;
+/// How far ahead of the opener's clock a box's `not_after` may be (15 minutes); later values
+/// are refused by [`open_secret`].
+pub const MAX_NOT_AFTER_AHEAD_S: u64 = 900;
 /// Length of the AEAD tag.
 const TAG_LEN: usize = 16;
 /// Length of the `not_after` prefix of an Auth-mode plaintext.
@@ -124,29 +133,42 @@ pub fn key_id(public_key: &[u8; KEY_LEN]) -> u32 {
 /// An RNG that serves the bytes it was given. hpke asks an X25519 encapsulation for exactly 32
 /// bytes (the RFC 9180 `DeriveKeyPair` input), which the RFC test vectors pin; production feeds
 /// it `getrandom` output so that a failing system source is an error, not a panic.
+///
+/// **Single use**: it serves exactly one request of exactly 32 bytes and panics on anything else
+/// (a second draw, or a different length), so it can never hand out repeated or padded bytes.
+/// Neither case is reachable from hpke 0.15.2, which the RFC vectors pin.
 struct SeededRng {
     bytes: Zeroizing<[u8; KEY_LEN]>,
+    drawn: bool,
+}
+
+impl SeededRng {
+    fn new(bytes: Zeroizing<[u8; KEY_LEN]>) -> Self {
+        Self {
+            bytes,
+            drawn: false,
+        }
+    }
 }
 
 impl TryRng for SeededRng {
     type Error = Infallible;
 
     fn try_next_u32(&mut self) -> Result<u32, Infallible> {
-        let mut b = [0u8; 4];
-        self.try_fill_bytes(&mut b)?;
-        Ok(u32::from_le_bytes(b))
+        panic!("SeededRng serves one 32-byte draw")
     }
 
     fn try_next_u64(&mut self) -> Result<u64, Infallible> {
-        let mut b = [0u8; 8];
-        self.try_fill_bytes(&mut b)?;
-        Ok(u64::from_le_bytes(b))
+        panic!("SeededRng serves one 32-byte draw")
     }
 
     fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
-        let n = dst.len().min(KEY_LEN);
-        dst[..n].copy_from_slice(&self.bytes[..n]);
-        dst[n..].fill(0);
+        assert!(
+            !self.drawn && dst.len() == KEY_LEN,
+            "SeededRng serves one 32-byte draw"
+        );
+        self.drawn = true;
+        dst.copy_from_slice(&self.bytes[..]);
         Ok(())
     }
 }
@@ -156,23 +178,32 @@ impl TryCryptoRng for SeededRng {}
 fn fresh_rng() -> Result<SeededRng, SealedError> {
     let mut bytes = Zeroizing::new([0u8; KEY_LEN]);
     getrandom::fill(&mut bytes[..]).map_err(|_| SealedError::Random)?;
-    Ok(SeededRng { bytes })
+    Ok(SeededRng::new(bytes))
 }
 
 /// Rejects a public key whose Diffie-Hellman with any scalar is all zero: the small-order
 /// points and their non-canonical encodings. A trial encapsulation does the work (hpke refuses
 /// an all-zero shared secret, RFC 9180 §7.1.4), so the answer is the library's own.
 fn check_not_low_order(pk: &KemPublic) -> Result<(), SealedError> {
-    let mut rng = SeededRng {
-        bytes: Zeroizing::new([7u8; KEY_LEN]),
-    };
+    let mut rng = SeededRng::new(Zeroizing::new([7u8; KEY_LEN]));
     <Kem as KemTrait>::encap_with_rng(pk, None, &mut rng)
         .map(|_| ())
         .map_err(|_| SealedError::LowOrderKey)
 }
 
+/// Whether the 32 bytes are the canonical little-endian encoding of a field element: bit 255
+/// clear and `u` below p = 2^255 - 19 (RFC 7748 §5 lets a receiver accept the others; this
+/// protocol does not, so that one key has one encoding and one key id).
+fn is_canonical(b: &[u8]) -> bool {
+    if b[31] & 0x80 != 0 {
+        return false;
+    }
+    // u >= p only for 0x7f ff .. ff followed by a low byte of at least 0xed.
+    !(b[31] == 0x7f && b[1..31].iter().all(|&x| x == 0xff) && b[0] >= 0xed)
+}
+
 fn parse_public(bytes: &[u8]) -> Result<KemPublic, SealedError> {
-    if bytes.len() != KEY_LEN {
+    if bytes.len() != KEY_LEN || !is_canonical(bytes) {
         return Err(SealedError::InvalidKey);
     }
     let pk = KemPublic::from_bytes(bytes).map_err(|_| SealedError::InvalidKey)?;
@@ -299,9 +330,11 @@ fn secret_aad(
 
 fn recovery_aad(
     desktop_id: &str,
+    job_id: &[u8; JOB_ID_LEN],
     rustic_key_id: &[u8; RUSTIC_KEY_ID_LEN],
 ) -> Result<Vec<u8>, SealedError> {
     let mut aad = desktop_aad(desktop_id)?;
+    aad.extend_from_slice(job_id);
     aad.extend_from_slice(rustic_key_id);
     Ok(aad)
 }
@@ -357,52 +390,36 @@ fn open_auth(
         .map_err(|_| SealedError::Rejected)
 }
 
-/// Base-mode seal with a caller-supplied RNG.
-fn seal_base<R: CryptoRng>(
-    recipient: &KemPublic,
-    info: &[u8],
-    aad: &[u8],
-    plaintext: &[u8],
-    rng: &mut R,
-) -> Result<Vec<u8>, SealedError> {
-    let (enc, ct) = single_shot_seal_with_rng::<ChaCha20Poly1305, HkdfSha256, Kem>(
-        &OpModeS::<Kem>::Base,
-        recipient,
-        info,
-        plaintext,
-        aad,
-        rng,
-    )
-    .map_err(|_| SealedError::Rejected)?;
-    Ok(join(&enc, &ct))
-}
-
-fn open_base(
-    recipient_sk: &KemSecret,
-    info: &[u8],
-    aad: &[u8],
-    sealed: &[u8],
-    min_total: usize,
-) -> Result<Zeroizing<Vec<u8>>, SealedError> {
-    let (enc, ct) = split(sealed, min_total)?;
-    single_shot_open::<ChaCha20Poly1305, HkdfSha256, Kem>(
-        &OpModeR::<Kem>::Base,
-        recipient_sk,
-        &enc,
-        info,
-        ct,
-        aad,
-    )
-    .map(Zeroizing::new)
-    .map_err(|_| SealedError::Rejected)
-}
-
 /// Seals `value` to privd's recipient key, authenticated by the owner key (docs/ipc.md §5.2).
 ///
 /// `not_after_unix_s` is the last second at which privd may accept the box. The returned box is
 /// `enc` ‖ ciphertext ‖ tag, `BOX_OVERHEAD + value.len()` bytes; it is ciphertext and not
 /// secret. Used by tests and by the 2D client.
 pub fn seal_secret(
+    owner_sk: &OwnerSecretKey,
+    recipient_pk: &RecipientPublicKey,
+    desktop_id: &str,
+    kind: SealedKind,
+    upload_nonce: &[u8; NONCE_LEN],
+    not_after_unix_s: u64,
+    value: &[u8],
+) -> Result<Vec<u8>, SealedError> {
+    let mut rng = fresh_rng()?;
+    seal_secret_with(
+        &mut rng,
+        owner_sk,
+        recipient_pk,
+        desktop_id,
+        kind,
+        upload_nonce,
+        not_after_unix_s,
+        value,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seal_secret_with<R: CryptoRng>(
+    rng: &mut R,
     owner_sk: &OwnerSecretKey,
     recipient_pk: &RecipientPublicKey,
     desktop_id: &str,
@@ -418,14 +435,13 @@ pub fn seal_secret(
     let mut plaintext = Zeroizing::new(Vec::with_capacity(TS_LEN + value.len()));
     plaintext.extend_from_slice(&not_after_unix_s.to_be_bytes());
     plaintext.extend_from_slice(value);
-    let mut rng = fresh_rng()?;
     seal_auth(
         &owner_sk.0,
         &recipient_pk.inner()?,
         INFO_SECRET,
         &aad,
         &plaintext,
-        &mut rng,
+        rng,
     )
 }
 
@@ -435,7 +451,8 @@ pub fn seal_secret(
 /// key schedule, so a box made by any other key fails to open. `desktop_id`, `kind` and
 /// `upload_nonce` are what privd itself expects (the request's desktop, the slot's kind, the
 /// nonce it issued) and must match what the sender bound. `now_unix_s` is privd's clock. A box
-/// whose `not_after` is before `now_unix_s` is [`SealedError::Expired`], reported only after
+/// whose `not_after` is before `now_unix_s` is [`SealedError::Expired`], and one more than
+/// [`MAX_NOT_AFTER_AHEAD_S`] ahead is [`SealedError::Rejected`]; both are reported only after
 /// the box authenticated.
 pub fn open_secret(
     recipient_sk: &RecipientSecretKey,
@@ -458,41 +475,83 @@ pub fn open_secret(
     let (ts, value) = plaintext
         .split_first_chunk::<TS_LEN>()
         .ok_or(SealedError::Rejected)?;
-    if u64::from_be_bytes(*ts) < now_unix_s {
+    let not_after = u64::from_be_bytes(*ts);
+    if not_after < now_unix_s {
         return Err(SealedError::Expired);
+    }
+    if not_after - now_unix_s > MAX_NOT_AFTER_AHEAD_S {
+        return Err(SealedError::Rejected);
     }
     Ok(Zeroizing::new(value.to_vec()))
 }
 
-/// Seals the recovery key to the owner public key (base mode, docs/ipc.md §34).
+/// Seals the recovery key for the owner (Auth mode, docs/ipc.md §34), authenticated by privd.
 ///
-/// `rustic_key_id` is the id of the key file that holds this key; it is bound into the `aad`
-/// together with the desktop, so the box cannot be moved to another desktop or key. The box is
+/// `recipient_sk` is **privd's own recipient secret key** (the sender), `owner_pk` the key the
+/// box is for (the enrolled owner key, or an Admin's throwaway key). `job_id` is the 16-byte id
+/// of the `GenerateRecoveryKey` job and `rustic_key_id` the id of the key file that holds this
+/// key; both are bound into the `aad` together with the desktop, so the box cannot be moved to
+/// another desktop, replayed as another job's answer or presented for another key. The box is
 /// `enc` ‖ ciphertext ‖ tag, `RECOVERY_BOX_OVERHEAD + key.len()` bytes.
 pub fn seal_recovery_key(
+    recipient_sk: &RecipientSecretKey,
     owner_pk: &OwnerPublicKey,
     desktop_id: &str,
+    job_id: &[u8; JOB_ID_LEN],
+    rustic_key_id: &[u8; RUSTIC_KEY_ID_LEN],
+    key: &[u8],
+) -> Result<Vec<u8>, SealedError> {
+    let mut rng = fresh_rng()?;
+    seal_recovery_key_with(
+        &mut rng,
+        recipient_sk,
+        owner_pk,
+        desktop_id,
+        job_id,
+        rustic_key_id,
+        key,
+    )
+}
+
+fn seal_recovery_key_with<R: CryptoRng>(
+    rng: &mut R,
+    recipient_sk: &RecipientSecretKey,
+    owner_pk: &OwnerPublicKey,
+    desktop_id: &str,
+    job_id: &[u8; JOB_ID_LEN],
     rustic_key_id: &[u8; RUSTIC_KEY_ID_LEN],
     key: &[u8],
 ) -> Result<Vec<u8>, SealedError> {
     if RECOVERY_BOX_OVERHEAD + key.len() > MAX_BOX_LEN {
         return Err(SealedError::Malformed);
     }
-    let aad = recovery_aad(desktop_id, rustic_key_id)?;
-    let mut rng = fresh_rng()?;
-    seal_base(&owner_pk.inner()?, INFO_RECOVERY, &aad, key, &mut rng)
+    let aad = recovery_aad(desktop_id, job_id, rustic_key_id)?;
+    seal_auth(
+        &recipient_sk.0,
+        &owner_pk.inner()?,
+        INFO_RECOVERY,
+        &aad,
+        key,
+        rng,
+    )
 }
 
 /// Opens a box made by [`seal_recovery_key`] with the owner secret key.
+///
+/// `recipient_pk` is the **pinned** privd recipient public key (the authenticated sender); a box
+/// from any other sender, desktop, job or rustic key is [`SealedError::Rejected`].
 pub fn open_recovery_key(
     owner_sk: &OwnerSecretKey,
+    recipient_pk: &RecipientPublicKey,
     desktop_id: &str,
+    job_id: &[u8; JOB_ID_LEN],
     rustic_key_id: &[u8; RUSTIC_KEY_ID_LEN],
     sealed: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, SealedError> {
-    let aad = recovery_aad(desktop_id, rustic_key_id)?;
-    open_base(
+    let aad = recovery_aad(desktop_id, job_id, rustic_key_id)?;
+    open_auth(
         &owner_sk.0,
+        &recipient_pk.inner()?,
         INFO_RECOVERY,
         &aad,
         sealed,
@@ -500,6 +559,8 @@ pub fn open_recovery_key(
     )
 }
 
+#[cfg(test)]
+mod kat;
 #[cfg(test)]
 mod rfc9180;
 #[cfg(test)]

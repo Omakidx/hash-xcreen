@@ -1,15 +1,17 @@
 //! RFC 9180 Appendix A test vectors for DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and
 //! ChaCha20Poly1305: A.2.1 (Base mode) and A.2.3 (Auth mode), sequence number 0, embedded as
-//! data. They run through the same private seal and open functions the public API uses, with
-//! the RFC's `ikmE` as the ephemeral randomness, so the code under test is what ships.
+//! data, with the RFC's `ikmE` as the ephemeral randomness. The Auth-mode vector runs through the
+//! same private seal and open functions the public API uses. Base mode is no longer used by the
+//! product (the recovery key box is Auth mode since the W5c-1 review); its vector stays to prove
+//! the library against the RFC in both modes, through local helpers.
 
-use hpke::{Kem as KemTrait, Serializable};
+use hpke::{
+    Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305,
+    kdf::HkdfSha256, single_shot_open, single_shot_seal_with_rng,
+};
 use zeroize::Zeroizing;
 
-use super::{
-    KEY_LEN, Kem, KemPublic, KemSecret, SeededRng, open_auth, open_base, public_bytes, seal_auth,
-    seal_base,
-};
+use super::{KEY_LEN, Kem, KemPublic, KemSecret, SeededRng, open_auth, public_bytes, seal_auth};
 use crate::encoding::hex_decode;
 
 fn h(s: &str) -> Vec<u8> {
@@ -19,7 +21,7 @@ fn h(s: &str) -> Vec<u8> {
 fn rng(ikm_e: &str) -> SeededRng {
     let mut bytes = Zeroizing::new([0u8; KEY_LEN]);
     bytes.copy_from_slice(&h(ikm_e));
-    SeededRng { bytes }
+    SeededRng::new(bytes)
 }
 
 /// hpke stores an X25519 secret clamped (RFC 7748 §5), where the RFC lists the raw
@@ -77,6 +79,36 @@ const A_2_3_IKM_S: &str = "9d8f94537d5a3ddef71234c0baedfad4ca6861634d0b94c3007fe
 const A_2_3_SK_SM: &str = "2def0cb58ffcf83d1062dd085c8aceca7f4c0c3fd05912d847b61f3e54121f05";
 const A_2_3_PK_SM: &str = "f0f4f9e96c54aeed3f323de8534fffd7e0577e4ce269896716bcb95643c8712b";
 
+fn seal_base(pk: &KemPublic, info: &[u8], aad: &[u8], pt: &[u8], rng: &mut SeededRng) -> Vec<u8> {
+    let (enc, ct) = single_shot_seal_with_rng::<ChaCha20Poly1305, HkdfSha256, Kem>(
+        &OpModeS::<Kem>::Base,
+        pk,
+        info,
+        pt,
+        aad,
+        rng,
+    )
+    .unwrap();
+    let mut out = vec![0u8; KEY_LEN];
+    enc.write_exact(&mut out);
+    out.extend_from_slice(&ct);
+    out
+}
+
+fn open_base(sk: &KemSecret, info: &[u8], aad: &[u8], boxed: &[u8]) -> Vec<u8> {
+    let (enc, ct) = boxed.split_at(KEY_LEN);
+    let enc = <Kem as KemTrait>::EncappedKey::from_bytes(enc).unwrap();
+    single_shot_open::<ChaCha20Poly1305, HkdfSha256, Kem>(
+        &OpModeR::<Kem>::Base,
+        sk,
+        &enc,
+        info,
+        ct,
+        aad,
+    )
+    .unwrap()
+}
+
 fn recipient(v: &Vector) -> (KemSecret, KemPublic) {
     let (sk, pk) = Kem::derive_keypair(&h(v.ikm_r));
     assert_eq!(sk_bytes(&sk), clamped(h(v.sk_rm)), "skRm");
@@ -89,13 +121,13 @@ fn a_2_1_base_mode_chacha20poly1305() {
     let v = &A_2_1_BASE;
     let (sk_r, pk_r) = recipient(v);
 
-    let boxed = seal_base(&pk_r, &h(v.info), &h(v.aad), &h(v.pt), &mut rng(v.ikm_e)).unwrap();
+    let boxed = seal_base(&pk_r, &h(v.info), &h(v.aad), &h(v.pt), &mut rng(v.ikm_e));
     let (enc, ct) = boxed.split_at(KEY_LEN);
     assert_eq!(enc, h(v.enc), "enc");
     assert_eq!(ct, h(v.ct), "ciphertext");
 
-    let opened = open_base(&sk_r, &h(v.info), &h(v.aad), &boxed, 48).unwrap();
-    assert_eq!(&opened[..], &h(v.pt)[..]);
+    let opened = open_base(&sk_r, &h(v.info), &h(v.aad), &boxed);
+    assert_eq!(opened, h(v.pt));
 }
 
 #[test]

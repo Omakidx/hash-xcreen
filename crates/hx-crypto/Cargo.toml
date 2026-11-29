@@ -22,7 +22,8 @@ bytes = "1"
 ed25519-dalek = "2"
 getrandom = "0.4"
 hmac = "0.12"
-hpke = { version = "0.15.2", default-features = false, features = ["alloc", "chacha", "x25519"] }
+# Pinned: the wire format of hx_crypto::sealed (and its RFC 9180 vectors) is tied to this exact release.
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "chacha", "x25519"] }
 hx-proto = { version = "0.1.0", path = "../hx-proto" }
 hx-transport = { version = "0.1.0", path = "../hx-transport" }
 prost = "0.14"
