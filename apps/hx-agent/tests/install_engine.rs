@@ -1665,6 +1665,207 @@ fn ssh_enrols_an_owner_key_and_needs_secrets_on_a_resume() {
     assert!(m2.result()["message"].as_str().unwrap().contains("--ssh"));
 }
 
+const DRIVE_TOKEN: &str = "1//0gFAKE-installer-drive-token_77";
+
+#[test]
+fn ssh_stores_the_drive_token_in_the_backup_stage_between_owner_key_and_pairing() {
+    let (mut m, dir) = fresh();
+    let mut f = frames_with_drive_token(DRIVE_TOKEN);
+    f.token = Some(zeroize::Zeroizing::new(
+        hx_crypto::PairingToken::generate()
+            .unwrap()
+            .to_text()
+            .as_bytes()
+            .to_vec(),
+    ));
+    f.owner_key = Some(zeroize::Zeroizing::new(vec![7u8; 32]));
+    assert_eq!(m.install(ssh_args(&dir, &[], &[]), Some(f)), 0);
+    // The desktop `main` got exactly the token, once.
+    assert_eq!(
+        m.daemons.drive_tokens,
+        vec![("main".to_owned(), DRIVE_TOKEN.as_bytes().to_vec())]
+    );
+    assert_eq!(m.state().unwrap().stages["backup"].state, "done");
+    // After the owner key, before the pairing token (the last stage, so its 15 minutes start late).
+    let log = &m.daemons.log;
+    let at = |name: &str| {
+        log.iter()
+            .position(|l| l == name)
+            .unwrap_or_else(|| panic!("{name} in {log:?}"))
+    };
+    assert!(at("enrol_owner_key") < at("set_backup_credentials"));
+    assert!(at("set_backup_credentials") < at("create_pairing_token"));
+    // The stage line says done, not deferred.
+    assert!(stage_lines(&m).contains(&("backup".to_owned(), "done".to_owned())));
+    // The token is in no output, no log and not in the recorded state.
+    let canary = "FAKE-installer-drive-token";
+    let state = std::fs::read_to_string(m.paths.at("/var/lib/hx/install-state.json")).unwrap();
+    assert!(!state.contains(canary));
+    assert!(!String::from_utf8_lossy(&m.out).contains(canary));
+    assert!(!String::from_utf8_lossy(&m.err).contains(canary));
+    let log_file =
+        std::fs::read_to_string(m.paths.at("/var/log/hx-install.log")).unwrap_or_default();
+    assert!(!log_file.contains(canary));
+}
+
+#[test]
+fn without_a_drive_token_the_backup_stage_is_deferred_and_privd_is_not_asked() {
+    let (m, _dir) = installed();
+    assert!(m.daemons.drive_tokens.is_empty());
+    assert!(!m.daemons.log.iter().any(|l| l == "set_backup_credentials"));
+    assert_eq!(m.state().unwrap().stages["backup"].state, "deferred");
+    assert!(stage_lines(&m).contains(&("backup".to_owned(), "deferred".to_owned())));
+}
+
+#[test]
+fn a_refused_drive_token_fails_the_backup_stage_and_a_resume_sends_it_again() {
+    let (mut m, dir) = fresh();
+    m.daemons.fail.insert(
+        "set_backup_credentials",
+        hx_agent::install::error::InstallError::from(hx_agent::cli::error::CliError::Remote(
+            hx_agent::cli::error::Remote {
+                code: hx_ipc::privd::pb::ErrorCode::ResourceExhausted,
+                detail: hx_ipc::privd::pb::ErrorDetail::JobRunning,
+                message: "a job is running".into(),
+                retryable: true,
+                retry_after_ms: 0,
+            },
+        )),
+    );
+    assert_eq!(
+        m.install(
+            ssh_args(&dir, &[], &[]),
+            Some(frames_with_drive_token(DRIVE_TOKEN))
+        ),
+        4
+    );
+    assert_eq!(m.result()["stage"], "backup");
+    assert!(m.daemons.drive_tokens.is_empty());
+    assert_eq!(m.state().unwrap().stages["backup"].state, "failed");
+    assert!(!m.result().to_string().contains("FAKE-installer"));
+    // The app resends the same input: the stage is never skipped on a resume and now succeeds.
+    let mut a = ssh_args(std::path::Path::new("/nonexistent"), &[], &[]);
+    a.bootstrap_dir = None;
+    assert_eq!(m.install(a, Some(frames_with_drive_token(DRIVE_TOKEN))), 0);
+    assert_eq!(m.daemons.drive_tokens.len(), 1);
+    assert_eq!(m.state().unwrap().stages["backup"].state, "done");
+}
+
+/// What privd does when it stores the token: the sealed credential appears on the host.
+fn privd_writes_the_credential(m: &Machine) {
+    let p = m.paths.at("/etc/hx/creds/drive-token.cred");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, b"sealed-fake").unwrap();
+}
+
+#[test]
+fn a_finished_backup_stage_is_skipped_on_every_resume_while_the_credential_exists() {
+    let (mut m, dir) = fresh();
+    let mut a = ssh_args(&dir, &[], &[]);
+    a.test_fail_after = Some("backup".into());
+    assert_eq!(
+        m.install(a, Some(frames_with_drive_token(DRIVE_TOKEN))),
+        1,
+        "the install fails after the backup stage"
+    );
+    assert_eq!(m.state().unwrap().stages["backup"].state, "done");
+    assert_eq!(m.daemons.drive_tokens.len(), 1);
+    privd_writes_the_credential(&m);
+    // Seven resumes in a row (privd allows 6 an hour): the stage is skipped each time and privd is
+    // not asked again.
+    for i in 0..7 {
+        let mut a = ssh_args(std::path::Path::new("/nonexistent"), &[], &[]);
+        a.bootstrap_dir = None;
+        assert_eq!(
+            m.install(a, Some(frames_with_drive_token(DRIVE_TOKEN))),
+            0,
+            "resume {i}: {}",
+            String::from_utf8_lossy(&m.err)
+        );
+        assert!(
+            stage_lines(&m).contains(&("backup".to_owned(), "skip".to_owned())),
+            "resume {i}: {:?}",
+            stage_lines(&m)
+        );
+        assert_eq!(m.daemons.drive_tokens.len(), 1, "resume {i}");
+    }
+    // Without the credential the stage runs again and sends the token.
+    std::fs::remove_file(m.paths.at("/etc/hx/creds/drive-token.cred")).unwrap();
+    let mut a = ssh_args(std::path::Path::new("/nonexistent"), &[], &[]);
+    a.bootstrap_dir = None;
+    assert_eq!(m.install(a, Some(frames_with_drive_token(DRIVE_TOKEN))), 0);
+    assert_eq!(m.daemons.drive_tokens.len(), 2);
+}
+
+#[test]
+fn a_rerun_without_a_token_reports_a_stored_credential_and_only_defers_when_there_is_none() {
+    let (mut m, dir) = fresh();
+    assert_eq!(
+        m.install(ssh_args(&dir, &[], &[]), Some(frames(None, None))),
+        0
+    );
+    assert_eq!(m.state().unwrap().stages["backup"].state, "deferred");
+    // A credential appears (the operator ran `backup drive-token`); a re-run records it.
+    privd_writes_the_credential(&m);
+    let mut a = ssh_args(std::path::Path::new("/nonexistent"), &[], &[]);
+    a.bootstrap_dir = None;
+    assert_eq!(m.install(a, Some(frames(None, None))), 0);
+    // Nothing to do: the stage is skipped (not work), the run says so, and no digest is recorded.
+    assert_eq!(m.state().unwrap().stages["backup"].state, "skipped");
+    assert_eq!(m.state().unwrap().drive_token_sha256, "");
+    let said = String::from_utf8_lossy(&m.err).into_owned();
+    assert!(said.contains("Backups are configured"), "{said}");
+    assert!(
+        said.contains("already installed"),
+        "it was not counted as work: {said}"
+    );
+    assert!(m.daemons.drive_tokens.is_empty(), "nothing was sent");
+    // A later --ssh run with a token runs the stage: no digest says it was this token.
+    let mut a = ssh_args(std::path::Path::new("/nonexistent"), &[], &[]);
+    a.bootstrap_dir = None;
+    assert_eq!(m.install(a, Some(frames_with_drive_token(DRIVE_TOKEN))), 0);
+    assert_eq!(m.daemons.drive_tokens.len(), 1);
+    assert_eq!(m.state().unwrap().stages["backup"].state, "done");
+    assert_eq!(m.state().unwrap().drive_token_sha256.len(), 64);
+}
+
+#[test]
+fn a_different_token_on_a_resume_runs_the_stage_and_the_same_token_skips_it() {
+    let (mut m, dir) = fresh();
+    let mut a = ssh_args(&dir, &[], &[]);
+    a.test_fail_after = Some("backup".into());
+    assert_eq!(m.install(a, Some(frames_with_drive_token(DRIVE_TOKEN))), 1);
+    privd_writes_the_credential(&m);
+    let first = m.state().unwrap().drive_token_sha256.clone();
+    assert_eq!(first.len(), 64);
+    assert!(!first.contains("FAKE"), "a digest, not the token");
+    let resume = |m: &mut Machine, token: &str| {
+        let mut a = ssh_args(std::path::Path::new("/nonexistent"), &[], &[]);
+        a.bootstrap_dir = None;
+        m.install(a, Some(frames_with_drive_token(token)))
+    };
+    // The same token: skipped, nothing sent.
+    assert_eq!(resume(&mut m, DRIVE_TOKEN), 0);
+    assert_eq!(m.daemons.drive_tokens.len(), 1);
+    assert_eq!(m.state().unwrap().drive_token_sha256, first);
+    // Another token: the stage runs, privd gets it, the digest follows.
+    let other = "1//0gFAKE-another-drive-token_99";
+    assert_eq!(resume(&mut m, other), 0);
+    assert_eq!(m.daemons.drive_tokens.len(), 2);
+    assert_eq!(m.daemons.drive_tokens[1].1, other.as_bytes());
+    assert_ne!(m.state().unwrap().drive_token_sha256, first);
+    // And that one now skips; no token at all skips too.
+    assert_eq!(resume(&mut m, other), 0);
+    assert_eq!(m.daemons.drive_tokens.len(), 2);
+    let mut a = ssh_args(std::path::Path::new("/nonexistent"), &[], &[]);
+    a.bootstrap_dir = None;
+    assert_eq!(m.install(a, Some(frames(None, None))), 0);
+    assert_eq!(m.daemons.drive_tokens.len(), 2);
+    // The state file holds the digest and never a token.
+    let state = std::fs::read_to_string(m.paths.at("/var/lib/hx/install-state.json")).unwrap();
+    assert!(!state.contains("FAKE"), "{state}");
+}
+
 #[test]
 fn interactive_asks_everything_first_and_ends_with_a_code() {
     let (mut m, dir) = fresh();

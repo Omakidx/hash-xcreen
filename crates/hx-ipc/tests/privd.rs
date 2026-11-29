@@ -371,15 +371,13 @@ fn command_classes_follow_section_5_1() {
         reserved,
         BTreeSet::from([
             "UpgradeIncus",
-            "BeginSecretUpload",
             "SetBackupSchedule",
-            "SetBackupCredentials",
             "RestoreConfirm",
             "GenerateRecoveryKey",
             "GetRecoveryKeyBox",
             "ConfirmRecoveryKey",
         ]),
-        "seven Phase 2 commands stay reserved (W5c adds GetRecoveryKeyBox and ConfirmRecoveryKey), and UpgradeIncus"
+        "BeginSecretUpload and SetBackupCredentials left the list in W5c-3; the recovery-key commands (W5c-4), SetBackupSchedule, RestoreConfirm and UpgradeIncus stay reserved"
     );
     assert_eq!(
         command_info(&every_command()[6]).max_deadline_ms,
@@ -2338,4 +2336,29 @@ fn the_uninstall_additions_are_known_values_and_the_result_lists_are_bounded() {
     assert!(privd::validate_frame(&result(many(64), 256), Side::Client).is_ok());
     assert!(privd::validate_frame(&result(many(65), 1), Side::Client).is_err());
     assert!(privd::validate_frame(&result(many(1), 257), Side::Client).is_err());
+}
+
+#[test]
+fn a_drive_token_value_is_16_to_1024_characters_of_the_json_safe_set() {
+    use hx_ipc::privd::{is_drive_token_char, is_drive_token_value};
+    let all: String = ('\0'..='\u{7f}')
+        .filter(|c| is_drive_token_char(*c as u8))
+        .collect();
+    assert_eq!(
+        all,
+        "+-./0123456789=ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~"
+    );
+    assert!(is_drive_token_value(&[b'a'; 16]));
+    assert!(is_drive_token_value(&[b'a'; 1024]));
+    assert!(!is_drive_token_value(&[b'a'; 15]));
+    assert!(!is_drive_token_value(&[b'a'; 1025]));
+    assert!(!is_drive_token_value(b""));
+    // Whatever would need escaping in JSON, and non-ASCII, is out.
+    for bad in [
+        b'"', b'\\', b' ', b'\n', 0, 0x7f, 0x80, b'{', b'}', b':', b',', 0xc3,
+    ] {
+        let mut v = vec![b'a'; 20];
+        v[7] = bad;
+        assert!(!is_drive_token_value(&v), "{bad:#x}");
+    }
 }

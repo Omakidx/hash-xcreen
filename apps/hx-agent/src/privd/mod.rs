@@ -18,6 +18,7 @@
 //! | [`update`] | self-update: manifest, keys, extraction, switch, health check (ipc.md 6.12) |
 //! | [`image`] | prebuilt desktop images: keys, `choose`, fetch, offline import, cache (ipc.md 6.5, 6.12) |
 //! | [`backup`] | the backup job runner: relay, Drive session, crash recovery (ipc.md Part 3) |
+//! | [`nonce`], [`credseal`], [`recipient`] | sealed uploads: the one-time nonces, the client of the sealing unit, privd's sealing key and the owner key (ipc.md 2.2, 5.2) |
 
 pub mod activation;
 pub mod audit;
@@ -27,6 +28,7 @@ pub mod cancel;
 pub mod clock;
 pub mod cmd;
 pub mod config;
+pub mod credseal;
 pub mod daemon;
 pub mod error;
 pub mod hardening;
@@ -34,6 +36,7 @@ pub mod identity;
 pub mod image;
 pub mod limiter;
 pub mod log;
+pub mod nonce;
 pub mod peergroups;
 pub mod pepper;
 pub mod probe;

@@ -10,6 +10,7 @@ pub mod backup;
 pub mod blockdev;
 pub mod common;
 pub mod create;
+pub mod credentials;
 pub mod desktop;
 pub mod docker;
 pub mod hostsetup;

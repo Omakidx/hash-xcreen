@@ -112,6 +112,10 @@ pub fn rate_rule(cmd: &Command) -> Option<RateRule> {
         // gatewayd refreshes it every 5 minutes: 120 an hour is 10 times that, per role and
         // desktop (ipc.md 6.14).
         Command::SetClientPresence(_) => r(HOUR, 120, true),
+        // W5c-3, per role and desktop and also for Admin (ipc.md 6.14): a client asks for a nonce
+        // once per upload; a token is replaced a few times at most.
+        Command::BeginSecretUpload(_) => r(HOUR, 30, true),
+        Command::SetBackupCredentials(_) => r(HOUR, 6, true),
         _ => None,
     }
 }
@@ -155,6 +159,7 @@ pub fn desktop_of(cmd: &Command) -> Option<&str> {
         Command::RestartSession(r) => &r.desktop_id,
         Command::DestroyDesktop(r) => &r.desktop_id,
         Command::BeginSecretUpload(r) => &r.desktop_id,
+        Command::SetBackupCredentials(r) => &r.desktop_id,
         Command::BackupRun(r) => &r.desktop_id,
         Command::BackupCancel(r) => &r.desktop_id,
         Command::BackupStatus(r) => &r.desktop_id,

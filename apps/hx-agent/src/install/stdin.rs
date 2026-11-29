@@ -6,7 +6,7 @@
 //! 2 PIN              6..=16 ASCII digits           required
 //! 3 PAIRING_TOKEN    hxt1-..., at most 1024        optional
 //! 4 OWNER_PUBLIC_KEY 32 bytes                      optional
-//! 5 DRIVE_TOKEN      reserved: refused in Phase 1
+//! 5 DRIVE_TOKEN      16..=1024 chars of [A-Za-z0-9._~/+=-]   optional (W5c-3): the `backup` stage
 //! ```
 //!
 //! At most 8192 bytes in total, each kind at most once, all of it within 30 seconds. EOF before
@@ -40,7 +40,8 @@ pub mod kind {
     pub const TOKEN: u8 = 3;
     /// The owner public key.
     pub const OWNER_KEY: u8 = 4;
-    /// Reserved.
+    /// The Google Drive refresh token (W5c-3): sent to privd as the plain `DRIVE_TOKEN` of
+    /// `SetBackupCredentials` by the `backup` stage.
     pub const DRIVE_TOKEN: u8 = 5;
 }
 
@@ -55,6 +56,8 @@ pub struct Frames {
     pub token: Option<Zeroizing<Vec<u8>>>,
     /// The owner public key (32 bytes).
     pub owner_key: Option<Zeroizing<Vec<u8>>>,
+    /// The Google Drive refresh token.
+    pub drive_token: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for Frames {
@@ -64,6 +67,7 @@ impl std::fmt::Debug for Frames {
             .field("pin", &self.pin.is_some())
             .field("token", &self.token.is_some())
             .field("owner_key", &self.owner_key.is_some())
+            .field("drive_token", &self.drive_token.is_some())
             .finish()
     }
 }
@@ -75,6 +79,7 @@ impl Frames {
         self.pin = None;
         self.token = None;
         self.owner_key = None;
+        self.drive_token = None;
     }
 }
 
@@ -181,6 +186,18 @@ fn check_token(v: &[u8]) -> Result<(), InstallError> {
     }
 }
 
+/// The refresh token rule of ipc.md 5.2 and 29 b, the one privd enforces again.
+fn check_drive_token(v: &[u8]) -> Result<(), InstallError> {
+    if hx_ipc::privd::is_drive_token_value(v) {
+        Ok(())
+    } else {
+        // Nothing of the value is shown.
+        Err(bad(
+            "the drive token is 16 to 1024 characters of A-Z a-z 0-9 . _ ~ / + = -",
+        ))
+    }
+}
+
 /// Reads the framed secrets from `r` (which enforces the deadline). `require_secrets` makes the
 /// password and the PIN mandatory (the `--ssh` mode).
 pub fn read_frames<R: Read + Settle>(
@@ -213,7 +230,7 @@ pub fn read_frames<R: Read + Settle>(
             kind::PIN => &mut out.pin,
             kind::TOKEN => &mut out.token,
             kind::OWNER_KEY => &mut out.owner_key,
-            kind::DRIVE_TOKEN => return Err(bad("record kind 5 is reserved")),
+            kind::DRIVE_TOKEN => &mut out.drive_token,
             _ => return Err(bad("unknown record kind")),
         };
         if slot.is_some() {
@@ -230,6 +247,7 @@ pub fn read_frames<R: Read + Settle>(
             kind::PASSWORD => check_password(&buf)?,
             kind::PIN => check_pin(&buf)?,
             kind::TOKEN => check_token(&buf)?,
+            kind::DRIVE_TOKEN => check_drive_token(&buf)?,
             _ => {
                 if len != 32 {
                     return Err(bad("the owner public key is 32 bytes"));
@@ -357,10 +375,16 @@ mod tests {
     fn duplicates_unknown_and_reserved_kinds_are_refused() {
         let dup = stream(&[rec(1, b"a"), rec(1, b"b"), end()]);
         assert!(parse(&dup, false).unwrap_err().message.contains("twice"));
-        for k in [5u8, 6, 200] {
+        for k in [6u8, 7, 200] {
             let s = stream(&[rec(k, b"x"), end()]);
             assert_eq!(parse(&s, false).unwrap_err().exit, 2, "kind {k}");
         }
+        let two = stream(&[
+            rec(5, b"1//0gFAKE-first-token-aaaa"),
+            rec(5, b"1//0gFAKE-second-token-bbb"),
+            end(),
+        ]);
+        assert!(parse(&two, false).unwrap_err().message.contains("twice"));
         assert!(parse(&stream(&[rec(1, b""), end()]), false).is_err());
         let mut bad_end = MAGIC.to_vec();
         bad_end.extend_from_slice(&[0, 1, 0, b'x']);
@@ -393,6 +417,56 @@ mod tests {
         assert!(case(3, b"nope"));
         assert!(case(4, &[0u8; 31]));
         assert!(case(4, &[0u8; 33]));
+    }
+
+    #[test]
+    fn the_drive_token_is_record_5_and_follows_the_refresh_token_rule() {
+        let token = b"1//0gFAKE-drive-token_value-0123";
+        let f = parse(
+            &stream(&[rec(1, b"p"), rec(2, b"123456"), rec(5, token), end()]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(&**f.drive_token.as_ref().unwrap(), token);
+        assert_eq!(f.drive_token.as_ref().unwrap().capacity(), token.len());
+        // Optional, even where the password and the PIN are required.
+        assert!(parse(&good(), true).unwrap().drive_token.is_none());
+        // 16 to 1024 characters of [A-Za-z0-9._~/+=-]; anything else is exit 2 and not shown.
+        let case = |v: &[u8]| parse(&stream(&[rec(5, v), end()]), false);
+        assert!(case(&[b'a'; 16]).is_ok());
+        assert!(case(&[b'a'; 1024]).is_ok());
+        assert!(case(&[b'a'; 15]).is_err());
+        assert!(case(&[b'a'; 1025]).is_err());
+        for bad in [
+            &b"has a space in it, 16+ chars"[..],
+            br#"quote"in-the-middle-of-token"#,
+            b"back\\slash-in-the-token-ab",
+            b"new\nline-in-the-token-abcd",
+            b"nul\0byte-in-the-token-abcd",
+            "non-ascii-é-in-the-token-abc".as_bytes(),
+        ] {
+            let e = case(bad).unwrap_err();
+            assert_eq!(e.exit, 2);
+            assert!(
+                !e.message.contains("quote") && !e.message.contains("slash"),
+                "{}",
+                e.message
+            );
+        }
+        // It counts toward the 8192-byte total like any record, and every cut is refused.
+        let full = stream(&[rec(1, b"p"), rec(2, b"123456"), rec(5, token), end()]);
+        for cut in 0..full.len() {
+            assert_eq!(
+                parse(&full[..cut], true).unwrap_err().exit,
+                2,
+                "cut at {cut}"
+            );
+        }
+        // Wiping drops it, and Debug shows presence only.
+        let mut f = parse(&full, true).unwrap();
+        assert!(!format!("{f:?}").contains("FAKE-drive"));
+        f.wipe();
+        assert!(f.drive_token.is_none());
     }
 
     #[test]

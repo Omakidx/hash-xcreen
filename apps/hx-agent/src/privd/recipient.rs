@@ -10,13 +10,14 @@
 //!   answers `FAILED_PRECONDITION` (`BACKUP_NOT_CONFIGURED`). So does a malformed file; the journal
 //!   gets one warning that names the credential, never its content.
 //! * The **owner key** is the public X25519 key the user's client holds the private half of,
-//!   enrolled by `EnrolOwnerKey` in `/var/lib/hx/owner-key` (32 raw bytes). [`read_owner_key`]
+//!   enrolled by `EnrolOwnerKey` in `/var/lib/hx/owner-key` (the type byte `0x01` and the 32 raw
+//!   bytes; the 32-byte file of W5c-2 is still read, decision 48). [`read_owner_key`]
 //!   reads it with `hx_crypto::sealed::OwnerPublicKey::from_bytes`, which refuses a low-order point
 //!   and a non-canonical encoding: a file that fails the check is **not enrolled**
 //!   (docs/ipc.md 6.13), so an old install is not bricked by a key enrolled before the check existed.
 //!
 //! The secret never leaves this module except through [`Recipient::secret`], which hands a borrow to
-//! the sealed-open code (W5c-3); it is `Zeroizing`-backed, not `Clone` and redacted in `Debug`.
+//! the sealed-open code (`cmd::credentials`); it is `Zeroizing`-backed, not `Clone` and redacted in `Debug`.
 
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -153,7 +154,21 @@ impl OwnerKey {
     }
 }
 
-/// Reads `/var/lib/hx/owner-key` (or a test's path): the 32 raw bytes of an X25519 public key.
+/// The type byte of the owner-key file for an X25519 key (docs/ipc.md 6.13, decision 48).
+pub const OWNER_KEY_TYPE_X25519: u8 = 1;
+
+/// The bytes of the owner-key file for `key`: the type byte, then the 32 bytes of the key.
+pub fn owner_key_file(key: &OwnerPublicKey) -> [u8; KEY_LEN + 1] {
+    let mut out = [0u8; KEY_LEN + 1];
+    out[0] = OWNER_KEY_TYPE_X25519;
+    out[1..].copy_from_slice(key.as_bytes());
+    out
+}
+
+/// Reads `/var/lib/hx/owner-key` (or a test's path). The file is the type byte `0x01` and the 32
+/// bytes of an X25519 public key (33 bytes), or, as W5c-2 wrote it, the 32 bytes alone, which are
+/// read as X25519 (decision 48). Any other length or type byte is [`OwnerKey::Invalid`]. This is
+/// the one reader: the start-time check, `GetRecipientKey` and `SetBackupCredentials` all use it.
 pub fn read_owner_key(path: &Path) -> OwnerKey {
     let file = match std::fs::OpenOptions::new()
         .read(true)
@@ -167,14 +182,20 @@ pub fn read_owner_key(path: &Path) -> OwnerKey {
     let Ok(meta) = file.metadata() else {
         return OwnerKey::Invalid;
     };
-    if !meta.is_file() || meta.len() != KEY_LEN as u64 {
+    if !meta.is_file() || !(meta.len() == KEY_LEN as u64 || meta.len() == KEY_LEN as u64 + 1) {
         return OwnerKey::Invalid;
     }
-    let mut buf = Vec::with_capacity(KEY_LEN + 1);
-    if file.take(KEY_LEN as u64 + 1).read_to_end(&mut buf).is_err() {
+    let mut buf = Vec::with_capacity(KEY_LEN + 2);
+    if file.take(KEY_LEN as u64 + 2).read_to_end(&mut buf).is_err() {
         return OwnerKey::Invalid;
     }
-    match OwnerPublicKey::from_bytes(&buf) {
+    let key = match buf.len() {
+        // The file of W5c-2: the raw key.
+        KEY_LEN => &buf[..],
+        n if n == KEY_LEN + 1 && buf[0] == OWNER_KEY_TYPE_X25519 => &buf[1..],
+        _ => return OwnerKey::Invalid,
+    };
+    match OwnerPublicKey::from_bytes(key) {
         Ok(k) => OwnerKey::Enrolled(k),
         Err(_) => OwnerKey::Invalid,
     }
@@ -292,12 +313,38 @@ mod tests {
             high_bit.to_vec(),
             p_itself.to_vec(),
             vec![1u8; 31],
-            vec![1u8; 33],
+            vec![1u8; 34],
             vec![],
         ] {
             std::fs::write(&p, &bad).unwrap();
             assert_eq!(read_owner_key(&p), OwnerKey::Invalid, "{bad:?}");
             assert_eq!(read_owner_key(&p).key(), None);
+        }
+        // The current format: the type byte and the key. Another type byte, or a bad key behind
+        // the right one, is invalid.
+        std::fs::write(&p, owner_key_file(&pk)).unwrap();
+        assert_eq!(read_owner_key(&p), OwnerKey::Enrolled(pk));
+        assert_eq!(std::fs::read(&p).unwrap().len(), 33);
+        for ty in [0u8, 2, 0x80, 0xff] {
+            let mut f = owner_key_file(&pk);
+            f[0] = ty;
+            std::fs::write(&p, f).unwrap();
+            assert_eq!(read_owner_key(&p), OwnerKey::Invalid, "type {ty}");
+        }
+        let mut low = [0u8; 33];
+        low[0] = OWNER_KEY_TYPE_X25519;
+        std::fs::write(&p, low).unwrap();
+        assert_eq!(
+            read_owner_key(&p),
+            OwnerKey::Invalid,
+            "a low-order key behind the type byte"
+        );
+        // A raw 32-byte file whose first byte happens to be 1 is the old format, not a type byte.
+        let mut raw = *pk.as_bytes();
+        raw[0] = 1;
+        if OwnerPublicKey::from_bytes(&raw).is_ok() {
+            std::fs::write(&p, raw).unwrap();
+            assert_eq!(read_owner_key(&p).key().map(|k| *k.as_bytes()), Some(raw));
         }
         // A link is refused.
         let target = d.path().join("elsewhere");

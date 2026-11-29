@@ -33,6 +33,8 @@ pub struct Secrets {
     pub token: Option<Zeroizing<Vec<u8>>>,
     /// The owner public key (32 bytes, not secret, but handled the same way).
     pub owner_key: Option<Zeroizing<Vec<u8>>>,
+    /// The Google Drive refresh token (stdin record 5): the `backup` stage hands it to privd.
+    pub drive_token: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for Secrets {

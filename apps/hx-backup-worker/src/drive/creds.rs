@@ -192,6 +192,30 @@ mod tests {
     }
 
     #[test]
+    fn what_privd_builds_by_hand_is_what_the_helper_parses() {
+        use hx_ipc::privd::{drive_token_json, is_drive_token_value};
+        // Every character of the set, at both length limits.
+        let all = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~/+=-";
+        for value in [
+            &b"1//0gFAKE-refresh-token_value"[..],
+            &all[..],
+            &[b'a'; 16][..],
+            &vec![b'Z'; 1024][..],
+            &[b'+'; 16][..],
+        ] {
+            assert!(is_drive_token_value(value));
+            let (json, at) = drive_token_json(value);
+            assert_eq!(&json[at.clone()], value);
+            assert!(json.len() <= 2048, "the credential's own cap");
+            assert!(Token::parse(&json).is_ok(), "{}", json.len());
+        }
+        // The helper refuses an unknown key, so a builder that added one would be caught.
+        let (json, _) = drive_token_json(b"1//0gFAKE-refresh-token_value");
+        let text = std::str::from_utf8(&json).unwrap();
+        assert!(text.starts_with(r#"{"refresh_token": ""#) && text.ends_with(r#""}"#));
+    }
+
+    #[test]
     fn the_token_credential_has_exactly_one_key_of_the_documented_shape() {
         let ok = br#"{"refresh_token":"1//fake-refresh-token_value"}"#;
         assert!(Token::parse(ok).is_ok());

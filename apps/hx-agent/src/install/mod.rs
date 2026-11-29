@@ -155,6 +155,7 @@ fn secrets_from(f: stdin::Frames) -> Secrets {
         pin: f.pin,
         token: f.token,
         owner_key: f.owner_key,
+        drive_token: f.drive_token,
     }
 }
 

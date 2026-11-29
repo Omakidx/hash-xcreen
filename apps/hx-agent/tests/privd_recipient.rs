@@ -237,13 +237,15 @@ async fn enrol_owner_key_refuses_low_order_and_non_canonical_keys() {
         "{:?}",
         h.audit.lines()
     );
-    // A good key is accepted and written as its 32 raw bytes.
+    // A good key is accepted and written as the type byte 0x01 and its 32 raw bytes (decision 48).
     let good = OwnerSecretKey::generate().unwrap().public_key();
     let r = run(&h, Role::Admin, enrol(good.as_bytes(), false)).await;
     assert!(matches!(r.result, Some(R::EnrolOwnerKey(_))), "{r:?}");
+    let mut want = vec![1u8];
+    want.extend_from_slice(good.as_bytes());
     assert_eq!(
         std::fs::read(h.dir.path().join("state/owner-key")).unwrap(),
-        good.as_bytes()
+        want
     );
     // Gateway still cannot enrol anything, good or bad.
     let (code, _, _) = err(&run(&h, Role::Gateway, enrol(good.as_bytes(), true)).await);
@@ -300,6 +302,32 @@ async fn an_invalid_enrolled_key_at_start_is_treated_as_not_enrolled_and_can_be_
     // A file of the wrong length is the same.
     let h = with_owner_file(&[1u8; 20]);
     assert!(!recipient_key(run(&h, Role::Gateway, get()).await).owner_key_enrolled);
+}
+
+#[tokio::test]
+async fn the_typed_owner_key_file_and_the_old_raw_one_are_both_enrolled_and_other_types_are_not() {
+    let good = OwnerSecretKey::generate().unwrap().public_key();
+    // The current format: the type byte and the key.
+    let typed = hx_agent::privd::recipient::owner_key_file(&good);
+    let h = with_owner_file(&typed);
+    assert!(recipient_key(run(&h, Role::Gateway, get()).await).owner_key_enrolled);
+    // An unknown type byte is not X25519 and is not enrolled, whatever follows.
+    for ty in [0u8, 2, 0xff] {
+        let mut f = typed;
+        f[0] = ty;
+        let h = with_owner_file(&f);
+        assert!(
+            !recipient_key(run(&h, Role::Gateway, get()).await).owner_key_enrolled,
+            "type {ty}"
+        );
+    }
+    // A key enrolled by W5c-2 (32 raw bytes) keeps working and is not rewritten.
+    let h = with_owner_file(good.as_bytes());
+    assert!(recipient_key(run(&h, Role::Gateway, get()).await).owner_key_enrolled);
+    assert_eq!(
+        std::fs::read(h.dir.path().join("state/owner-key")).unwrap(),
+        good.as_bytes()
+    );
 }
 
 #[tokio::test]

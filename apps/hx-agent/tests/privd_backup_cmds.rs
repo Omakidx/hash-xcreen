@@ -578,6 +578,10 @@ async fn a_successful_open_repo_clears_drive_reconnect_and_a_failed_one_does_not
     // D5.
     let rig = Rig::ready().await;
     rig.env.set_flag(None, Flag::DriveReconnect, true);
+    // `SetBackupCredentials` left the previous credential as `.old` (ipc.md 2.2, 26): it is the
+    // rollback until an OpenRepo proves the new token.
+    let old = rig.cfg.drive_cred.with_file_name("drive-token.cred.old");
+    std::fs::write(&old, b"sealed-previous").unwrap();
     rig.drive.knobs.lock().unwrap().open_error = Some(rpb::ErrorClass::Transient);
     run(&rig, gw()).await.unwrap();
     finished(&rig, rpb::JobKind::Backup).await;
@@ -585,6 +589,7 @@ async fn a_successful_open_repo_clears_drive_reconnect_and_a_failed_one_does_not
         rig.env.has_flag(None, Flag::DriveReconnect),
         "an OpenRepo that failed proves nothing"
     );
+    assert!(old.exists(), "a failed OpenRepo keeps the rollback");
     rig.drive.knobs.lock().unwrap().open_error = None;
     rig.worker(backup_ok);
     run(&rig, gw()).await.unwrap();
@@ -594,6 +599,95 @@ async fn a_successful_open_repo_clears_drive_reconnect_and_a_failed_one_does_not
     .await;
     finished(&rig, rpb::JobKind::Backup).await;
     assert!(rig.audit().contains("DRIVE_RECONNECT cleared"));
+    // The same answer proved the token, so the rollback is gone and the credential stays.
+    assert!(!old.exists(), "a successful OpenRepo removes .old");
+    assert!(rig.cfg.drive_cred.is_file());
+    assert!(
+        rig.audit()
+            .contains("previous drive token credential was removed")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_helper_that_may_hold_the_old_token_is_stopped_before_a_job_and_never_serves_one_while_it_runs()
+ {
+    // Decision 52: a failed stop after a replacement leaves a stale helper.
+    let rig = Rig::ready().await;
+    rig.env.set_flag(None, Flag::DriveReconnect, true);
+    let old = rig.cfg.drive_cred.with_file_name("drive-token.cred.old");
+    std::fs::write(&old, b"sealed-previous").unwrap();
+    rig.host.fail_always(
+        "stop_drive_service",
+        HostError::Failed("systemctl stop failed".into()),
+    );
+    assert!(rig.runner.stop_drive_helper().await.is_err());
+    assert!(rig.runner.helper_may_be_stale());
+    let stops = rig.host.count("stop_drive_service");
+
+    // The job's admission retries the stop; while it fails the job is refused, retryable, and
+    // nothing is created, `.old` survives and DRIVE_RECONNECT stays.
+    let e = err_of(run(&rig, gw()).await);
+    assert_eq!(e.code, ErrorCode::Unavailable, "{e:?}");
+    assert!(e.retryable);
+    assert_eq!(e.retry_after_ms, 5_000);
+    assert_eq!(
+        rig.host.count("stop_drive_service"),
+        stops + 1,
+        "the stop was retried"
+    );
+    assert_eq!(rig.host.count("create_helper"), 0, "no job was started");
+    assert!(old.exists(), "the only rollback survives");
+    assert!(rig.env.has_flag(None, Flag::DriveReconnect));
+    assert!(rig.runner.helper_may_be_stale());
+
+    // Once the stop works the same request runs, and its OpenRepo may now remove `.old`.
+    rig.host.clear_failure("stop_drive_service");
+    rig.worker(backup_ok);
+    run(&rig, gw()).await.unwrap();
+    rig.until("the flag to clear", || {
+        !rig.env.has_flag(None, Flag::DriveReconnect)
+    })
+    .await;
+    finished(&rig, rpb::JobKind::Backup).await;
+    assert!(!rig.runner.helper_may_be_stale());
+    assert!(!old.exists(), "proven by an OpenRepo on a fresh helper");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admissions_that_arrive_together_while_the_helper_is_stale_stop_it_once() {
+    // Decision 52: the stale check and the stop run under one mutex.
+    let rig = Rig::ready_with(&["main", "two"]).await;
+    rig.host.fail_always(
+        "stop_drive_service",
+        HostError::Failed("systemctl stop failed".into()),
+    );
+    assert!(rig.runner.stop_drive_helper().await.is_err());
+    rig.host.clear_failure("stop_drive_service");
+    // A slow stop, so that both admissions are inside the check at the same time.
+    rig.host.set_stop_delay_ms(300);
+    rig.worker(backup_ok);
+    let before = rig.host.drive_stops();
+    let (mut c1, mut c2) = (gw(), gw());
+    let (a, b) = tokio::join!(
+        cmds::backup_run(&rig.runner, &mut c1, run_req("main")),
+        cmds::backup_run(&rig.runner, &mut c2, run_req("two")),
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(rig.host.drive_stops(), before + 1, "exactly one stop");
+    assert!(!rig.runner.helper_may_be_stale());
+    rig.until("both jobs to finish", || {
+        rig.runner
+            .history("main")
+            .of_kind(rpb::JobKind::Backup)
+            .is_some()
+            && rig
+                .runner
+                .history("two")
+                .of_kind(rpb::JobKind::Backup)
+                .is_some()
+    })
+    .await;
 }
 
 // ----- BackupCancel ---------------------------------------------------------------------------

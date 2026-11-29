@@ -137,6 +137,12 @@ pub fn start_error<H: BackupHost, E: BackupEnv>(
             )
         }
         StartError::Invalid(r) => CmdError::invalid(r),
+        StartError::HelperStale => retry(
+            CmdError::unavailable(
+                "the Drive helper still holds the previous token and could not be stopped; try again shortly",
+            ),
+            5_000,
+        ),
         StartError::Host(m) => {
             log::error(&format!("backup admission for {desktop}: {m}"));
             CmdError::unavailable("the host could not start the job; see the journal")

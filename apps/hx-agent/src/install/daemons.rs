@@ -91,6 +91,9 @@ pub trait Daemons {
     fn pepper_enrol(&mut self, purpose: LockoutPurpose, input: &[u8]) -> Result<Vec<u8>>;
     /// `EnrolOwnerKey`.
     fn enrol_owner_key(&mut self, key: &[u8]) -> Result<()>;
+    /// `SetBackupCredentials` as Admin with the plain `DRIVE_TOKEN` as secret slot 0 (ipc.md 5.2);
+    /// returns whether a credential was replaced.
+    fn set_backup_credentials(&mut self, desktop_id: &str, token: &[u8]) -> Result<bool>;
     /// `Uninstall`.
     fn uninstall(&mut self, keep_desktop: bool, on: OnProgress<'_>) -> Result<UninstallSummary>;
     /// gatewayd `SetupWindow`.
@@ -249,6 +252,22 @@ impl Daemons for SocketDaemons {
             }))? {
             R::EnrolOwnerKey(_) => Ok(()),
             _ => Err(unexpected("EnrolOwnerKey").into()),
+        }
+    }
+
+    fn set_backup_credentials(&mut self, desktop_id: &str, token: &[u8]) -> Result<bool> {
+        match self.privd()?.call(
+            Command::SetBackupCredentials(pb::SetBackupCredentialsRequest {
+                desktop_id: desktop_id.to_owned(),
+            }),
+            &[OutSecret {
+                kind: pb::SecretKind::DriveToken,
+                bytes: token,
+            }],
+            &mut silent,
+        )? {
+            R::SetBackupCredentials(r) => Ok(r.replaced),
+            _ => Err(unexpected("SetBackupCredentials").into()),
         }
     }
 

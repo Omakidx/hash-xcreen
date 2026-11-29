@@ -9,6 +9,7 @@ use super::privd::{PrivdConn, ProgressLine};
 use super::text::scrub_output;
 use super::{Env, Outcome};
 
+mod credentials;
 mod desktop;
 mod devices;
 mod docker;
@@ -131,6 +132,8 @@ pub(crate) fn dispatch(env: &mut Env<'_>, cmd: Cmd) -> Result<Option<Outcome>, C
         Cmd::UpdateRollback { yes } => some(update::rollback(env, yes)),
         Cmd::Uninstall { keep_desktop, yes } => some(uninstall::run(env, keep_desktop, yes)),
         Cmd::PortRuleApply => some(port_rule::run(env)),
+        Cmd::OwnerEnrol { key, replace } => some(credentials::owner_enrol(env, key, replace)),
+        Cmd::BackupDriveToken { id } => some(credentials::drive_token(env, &id)),
         // Handled before the dispatch (their own output and exit codes).
         Cmd::Install(_) | Cmd::InternalEmptyDir { .. } => Ok(None),
     }

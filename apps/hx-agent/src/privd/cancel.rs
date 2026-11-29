@@ -157,6 +157,11 @@ impl Locks {
         }
     }
 
+    /// How many commands wait for the lock of `key` right now (tests observe contention).
+    pub fn waiters(&self, key: LockKey<'_>) -> usize {
+        self.lock_for(key).waiters.load(Ordering::SeqCst)
+    }
+
     fn lock_for(&self, key: LockKey<'_>) -> Arc<Lock> {
         match key {
             LockKey::Host => self.host.clone(),

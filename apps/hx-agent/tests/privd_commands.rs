@@ -1316,9 +1316,12 @@ async fn owner_key_enrolment_is_admin_only_and_replacing_needs_replace() {
         ErrorCode::FailedPrecondition
     );
     ok(run(&h, Role::Admin, enrol(true)).await);
+    // The file is the type byte (X25519) and the key (decision 48).
+    let mut want = vec![1u8];
+    want.extend_from_slice(&[7; 32]);
     assert_eq!(
         std::fs::read(h.dir.path().join("state/owner-key")).unwrap(),
-        vec![7; 32]
+        want
     );
 }
 
@@ -1327,15 +1330,12 @@ async fn reserved_and_unavailable_commands_answer_unimplemented() {
     let h = Harness::start(GW);
     make_ready(&h).await;
     for c in [
-        // The Phase 2 commands that stay reserved (ipc.md 6.14; W5c-1 adds GetRecoveryKeyBox).
+        // The Phase 2 commands that stay reserved (ipc.md 6.14): BeginSecretUpload and
+        // SetBackupCredentials left the list in W5c-3 (privd_credentials.rs); the recovery-key
+        // commands follow in W5c-4.
         Command::SetBackupSchedule(Default::default()),
-        Command::SetBackupCredentials(Default::default()),
         Command::RestoreConfirm(Default::default()),
         Command::GenerateRecoveryKey(Default::default()),
-        Command::BeginSecretUpload(pb::BeginSecretUploadRequest {
-            kind: pb::SecretKind::DriveToken as i32,
-            desktop_id: "main".into(),
-        }),
         Command::GetRecoveryKeyBox(Default::default()),
         Command::ConfirmRecoveryKey(Default::default()),
         // GetRecipientKey is implemented since W5c-2 (privd_recipient.rs).

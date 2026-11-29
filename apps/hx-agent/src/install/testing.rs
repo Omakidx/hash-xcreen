@@ -655,6 +655,8 @@ pub struct FakeDaemons {
     pub limit_calls: Vec<pb::Limits>,
     /// The owner key enrolled.
     pub owner_key: Option<Vec<u8>>,
+    /// The Drive tokens given to `SetBackupCredentials`, with the desktop id (test data).
+    pub drive_tokens: Vec<(String, Vec<u8>)>,
     /// What `Uninstall` answers.
     pub uninstall_answer: Option<InstallError>,
     /// `Uninstall` requests: keep flags.
@@ -689,6 +691,7 @@ impl FakeDaemons {
             host_requests: Vec::new(),
             limit_calls: Vec::new(),
             owner_key: None,
+            drive_tokens: Vec::new(),
             uninstall_answer: None,
             uninstalls: Vec::new(),
             fail: BTreeMap::new(),
@@ -871,6 +874,14 @@ impl Daemons for FakeDaemons {
         self.enter("enrol_owner_key")?;
         self.owner_key = Some(key.to_vec());
         Ok(())
+    }
+
+    fn set_backup_credentials(&mut self, desktop_id: &str, token: &[u8]) -> Result<bool> {
+        self.enter("set_backup_credentials")?;
+        let replaced = !self.drive_tokens.is_empty();
+        self.drive_tokens
+            .push((desktop_id.to_owned(), token.to_vec()));
+        Ok(replaced)
     }
 
     fn uninstall(&mut self, keep_desktop: bool, _on: OnProgress<'_>) -> Result<UninstallSummary> {

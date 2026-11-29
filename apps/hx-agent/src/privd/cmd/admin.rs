@@ -8,6 +8,7 @@ use crate::privd::audit;
 use crate::privd::daemon::{Ctx, Daemon, Reply};
 use crate::privd::error::CmdError;
 use crate::privd::limiter::Purpose;
+use crate::privd::recipient;
 use crate::privd::state::{Flag, write_atomic};
 
 /// `ResetLockout` (Admin): clears the failure counters and the lock of a purpose and the
@@ -39,8 +40,8 @@ pub fn reset_lockout<T: Transport + Clone + 'static>(
     Ok(response::Result::ResetLockout(pb::ResetLockoutResult {}))
 }
 
-/// `EnrolOwnerKey` (Admin): records the owner public key, 32 raw bytes of an X25519 key, in
-/// `owner-key` (0644). A wrong length, a low-order point and a non-canonical encoding are
+/// `EnrolOwnerKey` (Admin): records the owner public key (32 bytes of an X25519 key) in
+/// `owner-key` (0644) as the type byte `0x01` and the key (decision 48). A wrong length, a low-order point and a non-canonical encoding are
 /// `INVALID_ARGUMENT` (`hx_crypto::sealed::OwnerPublicKey::from_bytes`, ipc.md 6.13). Replacing an
 /// enrolled key, or repairing a file that failed the check at start, needs `replace`.
 pub fn enrol_owner_key<T: Transport + Clone + 'static>(
@@ -48,7 +49,7 @@ pub fn enrol_owner_key<T: Transport + Clone + 'static>(
     r: pb::EnrolOwnerKeyRequest,
 ) -> Result<Reply, CmdError> {
     // The message names the field and the rule, never the bytes.
-    OwnerPublicKey::from_bytes(&r.public_key).map_err(|e| match e {
+    let key = OwnerPublicKey::from_bytes(&r.public_key).map_err(|e| match e {
         SealedError::LowOrderKey => {
             CmdError::invalid("enrol_owner_key.public_key: a low-order point is not a key")
         }
@@ -64,8 +65,9 @@ pub fn enrol_owner_key<T: Transport + Clone + 'static>(
             "an owner-key file exists (it may be invalid; use replace)",
         ));
     }
-    write_atomic(&path, &r.public_key, 0o644)?;
-    d.audit_notice("owner key enrolled");
+    // The type byte and the key (decision 48).
+    write_atomic(&path, &recipient::owner_key_file(&key), 0o644)?;
+    d.audit_notice(&format!("owner key enrolled (key id {:08x})", key.key_id()));
     Ok(response::Result::EnrolOwnerKey(pb::EnrolOwnerKeyResult {}))
 }
 

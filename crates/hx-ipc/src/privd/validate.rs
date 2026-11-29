@@ -578,6 +578,45 @@ fn validate_slot(s: &pb::SecretSlot) -> Check {
     }
 }
 
+/// One character of a refresh token: `[A-Za-z0-9._~/+=-]`, nothing that would need escaping in the
+/// JSON that privd builds by hand around it (docs/ipc.md sections 5.2 and 29 b).
+pub fn is_drive_token_char(b: u8) -> bool {
+    matches!(
+        b,
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'~' | b'/' | b'+' | b'=' | b'-'
+    )
+}
+
+/// Whether `value` is a refresh token privd may use: 16 to 1 024 [`is_drive_token_char`]
+/// characters. Applied to a plain slot at decode time (the length is the slot's) and again to the
+/// value of an opened sealed box, which privd cannot see before it opens it.
+pub fn is_drive_token_value(value: &[u8]) -> bool {
+    (DRIVE_TOKEN_MIN_LEN..=DRIVE_TOKEN_MAX_LEN).contains(&value.len())
+        && value.iter().all(|b| is_drive_token_char(*b))
+}
+
+/// The text before the token in the credential's JSON (docs/ipc.md 29 b).
+const TOKEN_JSON_PREFIX: &[u8] = br#"{"refresh_token": ""#;
+/// The text after it.
+const TOKEN_JSON_SUFFIX: &[u8] = br#""}"#;
+
+/// Builds the Drive token credential `{"refresh_token": "<value>"}` **by hand**, in one
+/// `Zeroizing` buffer (no `serde_json`, which would leave copies), and returns it with the range
+/// where `value` sits. `value` must already satisfy [`is_drive_token_value`]: nothing in that set
+/// needs escaping. The Drive helper's `Token::parse` reads this shape (tested in
+/// `hx-backup-worker`).
+pub fn drive_token_json(value: &[u8]) -> (zeroize::Zeroizing<Vec<u8>>, std::ops::Range<usize>) {
+    let mut json = zeroize::Zeroizing::new(Vec::with_capacity(
+        TOKEN_JSON_PREFIX.len() + value.len() + TOKEN_JSON_SUFFIX.len(),
+    ));
+    json.extend_from_slice(TOKEN_JSON_PREFIX);
+    let start = json.len();
+    json.extend_from_slice(value);
+    let end = json.len();
+    json.extend_from_slice(TOKEN_JSON_SUFFIX);
+    (json, start..end)
+}
+
 /// Checks a received secret against the slot that declared it: exact length, and for plain
 /// passwords no `\n`, `\r` or NUL (the `hx_provision::Secrets::with_user_password` rules).
 ///
@@ -598,9 +637,7 @@ pub fn check_secret_against_slot(slot: &pb::SecretSlot, secret: &Secret) -> Chec
         // The refresh token rule of docs/ipc.md section 29 b: privd builds the credential's JSON
         // around these bytes by hand, so nothing that needs escaping may get in.
         require(
-            secret.expose().iter().all(
-                |b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'~' | b'/' | b'+' | b'=' | b'-'),
-            ),
+            secret.expose().iter().all(|b| is_drive_token_char(*b)),
             "secret: forbidden character",
         )?;
     }

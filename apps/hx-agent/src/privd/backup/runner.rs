@@ -25,7 +25,10 @@ use zeroize::Zeroizing;
 use super::completed::{
     CompletedRecord, MAX_FORGET_PER_JOB, entry_from_result, forget_list, quota_estimate,
 };
-use super::creds::{CredError, backup_key_present, drive_token_present, read_backup_key};
+use super::creds::{
+    CredError, backup_key_present, drive_token_present, old_path, read_backup_key,
+    remove_old_drive_token,
+};
 use super::drive_link::{self, OpenParams};
 use super::history::{History, HistoryEntry};
 use super::host::{BackupHost, HelperPlan, HostKind};
@@ -143,6 +146,10 @@ pub enum StartError {
     /// A host call failed before the slot was taken.
     #[error("{0}")]
     Host(String),
+    /// The Drive helper may hold the previous token and could not be stopped (ipc.md 2.2,
+    /// decision 52): no job is served by it.
+    #[error("the Drive helper may hold a previous token and could not be stopped")]
+    HelperStale,
     /// A bug.
     #[error("{0}")]
     Internal(String),
@@ -232,6 +239,13 @@ struct Inner<H: BackupHost, E: BackupEnv> {
     mono: Arc<dyn super::clock::Monotonic>,
     dirs: BackupDirs,
     slots: SlotTable,
+    /// The Drive helper may still hold the previous token (a failed stop after a replacement, or
+    /// privd started with `drive-token.cred.old` present). Admission retries the stop and refuses
+    /// the job while it fails; `.old` and `DRIVE_RECONNECT` are untouched while it is set.
+    helper_stale: AtomicBool,
+    /// Serialises the stale check and the stop at admission, so that admissions arriving together
+    /// stop the helper once and the others see the flag cleared (decision 52).
+    helper_gate: tokio::sync::Mutex<()>,
     budget: Arc<Semaphore>,
     active: Mutex<HashMap<String, Active>>,
     last: Mutex<HashMap<String, JobStatus>>,
@@ -439,6 +453,9 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
     ) -> Self {
         let dirs = BackupDirs::new(&cfg.state_dir);
         let upload = Arc::new(UploadPolicy::load(dirs.clone(), mono.clone(), env.as_ref()));
+        // A leftover `.old` means a replacement happened and no OpenRepo has proven it since:
+        // privd may have crashed between the write and the stop of the helper.
+        let stale = old_path(&cfg.drive_cred).exists();
         Self {
             inner: Arc::new(Inner {
                 cfg,
@@ -447,6 +464,8 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
                 mono,
                 dirs,
                 slots: SlotTable::default(),
+                helper_stale: AtomicBool::new(stale),
+                helper_gate: tokio::sync::Mutex::new(()),
                 budget: Arc::new(Semaphore::new(RELAY_FRAME_SLOTS)),
                 active: Mutex::new(HashMap::new()),
                 last: Mutex::new(HashMap::new()),
@@ -1005,6 +1024,44 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         self.inner.env.desktop_known(desktop) && crate::privd::is_safe_desktop_id(desktop)
     }
 
+    /// Takes **every** desktop's job slot (`SetBackupCredentials`, ipc.md 6.14 step 2): a running
+    /// job holds the Drive token open, and a credential replaced under it would leave the job half
+    /// on the old one. Either all slots come back or none: when one is held, the ones already taken
+    /// are released and `Err` names that desktop (a job or an admission is in progress there).
+    /// The guards release their slots when dropped.
+    pub fn take_all_slots(&self) -> Result<Vec<SlotGuard>, String> {
+        let mut ids = self.inner.env.desktops();
+        ids.sort();
+        let mut guards = Vec::with_capacity(ids.len());
+        for id in ids {
+            match self.inner.slots.take(&id) {
+                Some(g) => guards.push(g),
+                None => return Err(id),
+            }
+        }
+        Ok(guards)
+    }
+
+    /// Stops the Drive helper (`systemctl stop hx-drive.service`) so that its cached token is never
+    /// used again: the next job's socket activation starts it with the credential then on disk.
+    /// The error text is for the journal.
+    pub async fn stop_drive_helper(&self) -> Result<(), String> {
+        let r = self
+            .inner
+            .host
+            .stop_drive_service()
+            .await
+            .map_err(|e| e.to_string());
+        // A failed stop leaves a helper that may hold the previous token; a successful one ends it.
+        self.inner.helper_stale.store(r.is_err(), Ordering::SeqCst);
+        r
+    }
+
+    /// Whether the Drive helper may still hold a previous token (tests).
+    pub fn helper_may_be_stale(&self) -> bool {
+        self.inner.helper_stale.load(Ordering::SeqCst)
+    }
+
     /// The back-off of `desktop` while it runs (`backoff.json`); `None` when there is none or
     /// it has passed or cannot be read.
     pub fn backoff(&self, desktop: &str) -> Option<Backoff> {
@@ -1143,6 +1200,15 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
             i.env
                 .audit("needs_attention=DRIVE_RECONNECT (the Drive token credential is missing)");
             return Err(StartError::DriveReconnect);
+        }
+        // A helper that may hold the previous token is stopped first; if it cannot be, the job is
+        // refused rather than served on a token that `SetBackupCredentials` replaced.
+        if i.helper_stale.load(Ordering::SeqCst) {
+            // One admission at a time stops it; the flag is read again once the gate is ours.
+            let _gate = i.helper_gate.lock().await;
+            if i.helper_stale.load(Ordering::SeqCst) && self.stop_drive_helper().await.is_err() {
+                return Err(StartError::HelperStale);
+            }
         }
         if kind == JobKind::Backup {
             match i.host.pool_space() {
@@ -1653,11 +1719,27 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
                 // The Drive helper has just used the token: it works, so the host no longer needs
                 // the user to reconnect Drive (ipc.md section 26, decision 20). Only privd can
                 // prove it, which is why gatewayd cannot clear the flag.
-                if i.env.flags_for(&desktop).contains(&Flag::DriveReconnect) {
+                // While the helper may hold a previous token (decision 52) the answer proves
+                // nothing about the stored one: neither the flag nor `.old` is touched.
+                let proven = !i.helper_stale.load(Ordering::SeqCst);
+                if proven && i.env.flags_for(&desktop).contains(&Flag::DriveReconnect) {
                     i.env.set_flag(None, Flag::DriveReconnect, false);
                     i.env.audit(
                         "needs_attention=DRIVE_RECONNECT cleared (the Drive helper opened the repository)",
                     );
+                }
+                // The same answer proves the token that `SetBackupCredentials` stored, so the
+                // credential it replaced is no longer needed for a rollback (ipc.md 2.2, 26).
+                if proven {
+                    match remove_old_drive_token(&i.cfg.drive_cred) {
+                        Ok(true) => i.env.audit(
+                            "the previous drive token credential was removed (the Drive helper opened the repository)",
+                        ),
+                        Ok(false) => {}
+                        Err(e) => crate::privd::log::warn(&format!(
+                            "cannot remove the previous drive token credential: {e}"
+                        )),
+                    }
                 }
                 if open.takeover {
                     // The new owner starts no write job for 2 minutes (ipc.md section 29).

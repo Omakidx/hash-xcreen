@@ -100,6 +100,11 @@ pub enum Cmd {
         keep_desktop: Option<bool>,
         yes: bool,
     },
+    /// `owner enrol <public-key> [--replace]`: `EnrolOwnerKey` (ipc.md 6.13). The key is public.
+    OwnerEnrol { key: [u8; 32], replace: bool },
+    /// `backup drive-token [--desktop <id>]`: the Drive refresh token at a hidden prompt, sent as
+    /// the plain `DRIVE_TOKEN` of `SetBackupCredentials` (ipc.md 5.2, 6.14).
+    BackupDriveToken { id: String },
     /// `install` (the installer engine, `crate::install`).
     Install(Box<InstallArgs>),
     /// `port-rule apply`: re-applies the nftables accept rule (run by `hx-agent-port.service`).
@@ -299,6 +304,21 @@ fn desktop_id(o: &Opts) -> Result<String, CliError> {
     } else {
         Err(usage("--desktop must match ^[a-z][a-z0-9]{0,11}$"))
     }
+}
+
+/// 64 hexadecimal digits (either case) as 32 bytes. The text is not echoed on a failure.
+fn parse_public_key(s: &str) -> Result<[u8; 32], CliError> {
+    let bad = || usage("the owner public key is 64 hexadecimal digits (32 bytes, X25519)");
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad());
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in s.as_bytes().chunks(2).enumerate() {
+        let hi = (pair[0] as char).to_digit(16).ok_or_else(bad)?;
+        let lo = (pair[1] as char).to_digit(16).ok_or_else(bad)?;
+        out[i] = (hi * 16 + lo) as u8;
+    }
+    Ok(out)
 }
 
 fn ttl(o: &Opts) -> Result<u32, CliError> {
@@ -646,6 +666,44 @@ fn parse_cmd(args: &[String], help: bool) -> Result<Cmd, CliError> {
             Ok(Cmd::Uninstall {
                 keep_desktop: keep,
                 yes: o.flag("--yes"),
+            })
+        }
+        "owner" => {
+            let (_, r) = group(&["enrol"])?;
+            let o = opts(&r, &["--replace"], &[])?;
+            let key = parse_public_key(
+                &o.positionals(1, "the owner public key (64 hexadecimal digits)")?[0],
+            )?;
+            Ok(Cmd::OwnerEnrol {
+                key,
+                replace: o.flag("--replace"),
+            })
+        }
+        "backup" => {
+            let (_, r) = group(&["drive-token"])?;
+            // A token is never an argument, a file, an environment variable or a pipe: it is read
+            // at a hidden prompt on the terminal (decision 49). Say so instead of "unknown option".
+            if r.iter().any(|a| {
+                let name = a.split('=').next().unwrap_or(a);
+                matches!(
+                    name,
+                    "--token"
+                        | "--drive-token"
+                        | "--refresh-token"
+                        | "--stdin"
+                        | "--file"
+                        | "--from-file"
+                )
+            }) {
+                return Err(usage(
+                    "backup drive-token reads the token at a hidden prompt on the terminal only: \
+                     it is never an argument, a file, an environment variable or standard input",
+                ));
+            }
+            let o = opts(&r, &[], &["--desktop"])?;
+            o.positionals(0, "")?;
+            Ok(Cmd::BackupDriveToken {
+                id: desktop_id(&o)?,
             })
         }
         "install" => parse_install(rest),

@@ -50,7 +50,7 @@ is an error: privd refuses to start rather than reset a lockout or a window.
 | `privd-state` | JSON: phase and setup window (`return_to`, start, expiry), desktop registry with per-desktop attention flags, host-wide flags, the last `SetupHost` options | 0600 |
 | `ratelimit` | JSON: `PepperVerify` failure times per purpose and the locks, `PepperEnrol` call times, current-password check times | 0600 |
 | `pepper.key` | 32 random bytes, the verifier pepper, **only when there is no systemd credential** (a development run, or a host that has not migrated yet; see "The pepper") | 0600 |
-| `owner-key` | the enrolled owner public key: 32 raw bytes of an X25519 key, checked by `EnrolOwnerKey` and again at start (`recipient.rs`); a file that fails the check is treated as not enrolled, with one journal warning | 0644 |
+| `owner-key` | the enrolled owner public key: the type byte `0x01` (X25519) and the 32 raw bytes of the key (33 bytes; a 32-byte file of W5c-2 is still read as X25519), checked by `EnrolOwnerKey` and again at start (`recipient.rs`, one reader for all uses); a file that fails the check is treated as not enrolled, with one journal warning | 0644 |
 | `uninstall-state` | JSON: present once an `Uninstall` has begun (see "Uninstall"); while it exists privd refuses everything but `Uninstall` and Admin reads | 0600 |
 | `updates-state` | JSON: highest accepted manifest timestamp, the verified version, a `pending` update awaiting its health check, the last automatic rollback | 0600 |
 | `staging/` | privd's own verified copies: the staged manifest and signature (the artifact is an unnamed `O_TMPFILE`, never a name here) | dir 0700 |
@@ -174,7 +174,8 @@ waiters and a 10 s wait). `Ping` is answered at once, at most 10 times a second.
 | Uninstall | implemented, narrowed to what privd created (see "Uninstall"); the CLI removes units, credentials, binaries and gatewayd's state |
 | ResetLockout, EnrolOwnerKey | implemented |
 | BackupRun, BackupCancel, BackupStatus, ListBackups, VerifyBackup, PruneBackups, RestoreStart, RestoreStatus, DiscardRestore, SetClientPresence | implemented over the job runner (ipc.md 6.14, W5b-1 and W5b-2; `cmd/backup.rs`; see "The backup job runner"); `SetClientPresence` feeds the upload cap and a `BACKUP` runs the quota check first (ipc.md 29) |
-| UpgradeIncus, BeginSecretUpload, SetBackupSchedule, SetBackupCredentials, RestoreConfirm, GenerateRecoveryKey, GetRecoveryKeyBox, ConfirmRecoveryKey | `UNIMPLEMENTED` (reserved) |
+| BeginSecretUpload, SetBackupCredentials | implemented (W5c-3, ipc.md 5.2, 6.14; `cmd/credentials.rs`): the nonce store (`nonce.rs`, 12 Gateway and 4 Admin, 10 minutes, single use, consumed first), the sealed open (`hx_crypto::sealed::open_secret`) or the Admin plain token, every desktop's job slot (`JOB_RUNNING`), the sealing unit (`credseal.rs`, `/run/hx/credseal.sock`: connect 5 s, answer 20 s and at most 8 KiB, validated before anything is replaced), `drive-token.cred` written atomically with the `.old` rule (`backup/creds.rs`; the next successful `OpenRepo` removes `.old`), the Drive helper stopped, `DRIVE_RECONNECT` cleared. A sealed slot of any other command or kind stays `UNIMPLEMENTED` |
+| UpgradeIncus, SetBackupSchedule, RestoreConfirm, GenerateRecoveryKey, GetRecoveryKeyBox, ConfirmRecoveryKey | `UNIMPLEMENTED` (reserved; the recovery-key commands follow in W5c-4) |
 | PepperVerify, PepperEnrol, RecordEvent | implemented |
 
 ## The backup job runner

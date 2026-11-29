@@ -30,7 +30,7 @@ pub struct CommandInfo {
     /// The command's maximum deadline in milliseconds: the value of section 8 where it gives
     /// one, otherwise the value chosen in this table (also listed in section 8). `None` only
     /// for reserved commands whose contract is not written yet, which answer `UNIMPLEMENTED` at
-    /// once and use [`DEFAULT_DEADLINE_MS`]; the W5c commands carry the deadlines of section 6.14
+    /// once and use [`DEFAULT_DEADLINE_MS`]; the W5c-4 commands carry the deadlines of section 6.14
     /// although they are still reserved.
     pub max_deadline_ms: Option<u32>,
 }
@@ -113,13 +113,13 @@ pub fn command_info(cmd: &Command) -> CommandInfo {
         Command::PepperVerify(_) => info("PepperVerify", A, false, S30),
         Command::PepperEnrol(_) => info("PepperEnrol", A, false, S30),
         Command::RecordEvent(_) => info("RecordEvent", A, false, S10),
-        Command::BeginSecretUpload(_) => info("BeginSecretUpload", A, true, S10),
+        Command::BeginSecretUpload(_) => info("BeginSecretUpload", A, false, S10),
         Command::BackupRun(_) => info("BackupRun", A, false, S60),
         Command::BackupCancel(_) => info("BackupCancel", A, false, S10),
         Command::BackupStatus(_) => info("BackupStatus", R, false, WATCH),
         Command::ListBackups(_) => info("ListBackups", R, false, S10),
         Command::SetBackupSchedule(_) => info("SetBackupSchedule", A, true, None),
-        Command::SetBackupCredentials(_) => info("SetBackupCredentials", A, true, S60),
+        Command::SetBackupCredentials(_) => info("SetBackupCredentials", A, false, S60),
         Command::VerifyBackup(_) => info("VerifyBackup", A, false, S60),
         Command::PruneBackups(_) => info("PruneBackups", A, false, S60),
         Command::RestoreStart(_) => info("RestoreStart", A, false, M2),

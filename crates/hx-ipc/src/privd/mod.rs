@@ -28,7 +28,10 @@ pub use commands::{
     gateway_denied, is_valid_desktop_id, is_valid_image_file_name, is_valid_snapshot_name,
     is_valid_update_version, is_valid_username_syntax, snapshot_kind_of,
 };
-pub use validate::{check_secret_against_slot, validate_frame, validate_request};
+pub use validate::{
+    check_secret_against_slot, drive_token_json, is_drive_token_char, is_drive_token_value,
+    validate_frame, validate_request,
+};
 
 /// Generated `hx.privd.v1` types.
 pub use crate::generated_privd::hx::privd::v1 as pb;
