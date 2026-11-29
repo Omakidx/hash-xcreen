@@ -69,6 +69,8 @@ pub const RUSTIC_KEY_ID_LEN: usize = 32;
 pub const MAX_REMOVE_KEY_IDS: usize = 4;
 /// Length of the recovery key box of `GetRecoveryKeyBox`: `enc` 32, the 30-character key, tag 16.
 pub const RECOVERY_BOX_LEN: usize = 78;
+/// Length of a sealed `RECOVERY_KEY` upload: `enc` 32, `not_after` 8, the 30-character key, tag 16.
+pub const SEALED_RECOVERY_KEY_LEN: usize = 86;
 
 /// Maximum length of `Hello.software`.
 pub const MAX_SOFTWARE_LEN: usize = 64;

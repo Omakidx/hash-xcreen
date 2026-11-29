@@ -18,7 +18,8 @@ use super::{
     MAX_ERROR_MESSAGE_LEN, MAX_LAST_JOBS, MAX_LIST_BACKUPS, MAX_PASSWORD_BYTES,
     MAX_PROGRESS_STEP_LEN, MAX_REMOVE_KEY_IDS, MAX_SECRET_BYTES, MAX_SECRET_SLOTS,
     MAX_SOFTWARE_LEN, MAX_UNINSTALL_ITEMS, MAX_UNINSTALL_TEXT_LEN, MAX_WATCH_S, RECOVERY_BOX_LEN,
-    RUSTIC_KEY_ID_LEN, SEALED_OVERHEAD, SNAPSHOT_ID_LEN, Side, UPLOAD_NONCE_LEN, X25519_KEY_LEN,
+    RUSTIC_KEY_ID_LEN, SEALED_OVERHEAD, SEALED_RECOVERY_KEY_LEN, SNAPSHOT_ID_LEN, Side,
+    UPLOAD_NONCE_LEN, X25519_KEY_LEN,
 };
 use crate::error::FrameError;
 use crate::secret::Secret;
@@ -116,12 +117,18 @@ fn validate_response(r: &pb::Response) -> Check {
         ),
         Some(R::GenerateRecoveryKey(r)) => {
             require(r.job_id.len() == JOB_ID_LEN, "generate_recovery_key.job_id")?;
-            known::<pb::BackupJobKind>(r.kind, "generate_recovery_key.kind")
+            require(
+                matches!(
+                    pb::BackupJobKind::try_from(r.kind),
+                    Ok(pb::BackupJobKind::Init | pb::BackupJobKind::Keys)
+                ),
+                "generate_recovery_key.kind",
+            )
         }
         Some(R::GetRecoveryKeyBox(r)) => {
             require(
-                r.key_id.len() == RUSTIC_KEY_ID_LEN,
-                "get_recovery_key_box.key_id",
+                r.rustic_key_id.len() == RUSTIC_KEY_ID_LEN,
+                "get_recovery_key_box.rustic_key_id",
             )?;
             require(
                 r.sealed.len() == RECOVERY_BOX_LEN,
@@ -353,6 +360,14 @@ fn validate_arguments(cmd: &Command) -> Check {
                         .iter()
                         .all(|k| k.len() == RUSTIC_KEY_ID_LEN),
                 "generate_recovery_key.remove_key_ids",
+            )?;
+            // docs/ipc.md section 28 forbids duplicate ids in a KEYS job's removal list.
+            require(
+                r.remove_key_ids
+                    .iter()
+                    .enumerate()
+                    .all(|(i, k)| !r.remove_key_ids[..i].contains(k)),
+                "generate_recovery_key.remove_key_ids: duplicate",
             )
         }
         Command::GetRecoveryKeyBox(r) => {
@@ -522,11 +537,15 @@ fn validate_slot(s: &pb::SecretSlot) -> Check {
             "secret_slots.length",
         )?,
         // A sealed box is `enc` (32) + `not_after` (8) + the value + the tag (16).
-        (SecretKind::DriveToken | SecretKind::RecoveryKey, true) => require(
+        (SecretKind::DriveToken, true) => require(
             (SEALED_OVERHEAD + DRIVE_TOKEN_MIN_LEN..=SEALED_OVERHEAD + DRIVE_TOKEN_MAX_LEN)
                 .contains(&len),
             "secret_slots.length",
         )?,
+        // The recovery key has a fixed format (30 characters), so its box has one length.
+        (SecretKind::RecoveryKey, true) => {
+            require(len == SEALED_RECOVERY_KEY_LEN, "secret_slots.length")?
+        }
         // CurrentPassword and MacInput are plain only; RECOVERY_KEY is sealed only; BACKUP_KEY
         // was withdrawn in v0.5 and is refused in both forms.
         _ => return invalid("secret_slots.sealed"),

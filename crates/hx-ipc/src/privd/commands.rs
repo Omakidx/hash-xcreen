@@ -223,6 +223,8 @@ pub fn admin_only_argument(cmd: &Command) -> Option<&'static str> {
                 Some("generate_recovery_key.recipient_public_key")
             } else if !r.remove_key_ids.is_empty() {
                 Some("generate_recovery_key.remove_key_ids")
+            } else if r.adopt_existing.is_some() {
+                Some("generate_recovery_key.adopt_existing")
             } else {
                 None
             }

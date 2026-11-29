@@ -167,6 +167,7 @@ fn every_command() -> Vec<Command> {
             desktop_id: id(),
             recipient_public_key: None,
             remove_key_ids: vec![],
+            adopt_existing: None,
         }),
         Command::GetRecoveryKeyBox(GetRecoveryKeyBoxRequest {
             desktop_id: id(),
@@ -558,6 +559,7 @@ fn plain_drive_token_and_recovery_arguments_are_admin_only() {
             desktop_id: ID.into(),
             recipient_public_key: recipient.map(Into::into),
             remove_key_ids: remove.into_iter().map(Into::into).collect(),
+            adopt_existing: None,
         })
     };
     assert_eq!(privd::admin_only_argument(&grk(None, vec![])), None);
@@ -577,13 +579,46 @@ fn plain_drive_token_and_recovery_arguments_are_admin_only() {
     // Their syntax.
     for (cmd, ok) in [
         (grk(None, vec![]), true),
-        (grk(Some(vec![9; 32]), vec![vec![1; 32]; 4]), true),
+        (
+            grk(Some(vec![9; 32]), (1..=4).map(|i| vec![i; 32]).collect()),
+            true,
+        ),
         (grk(Some(vec![9; 31]), vec![]), false),
         (grk(None, vec![vec![1; 31]]), false),
-        (grk(None, vec![vec![1; 32]; 5]), false),
+        (grk(None, (1..=5).map(|i| vec![i; 32]).collect()), false),
+        (grk(None, vec![vec![1; 32], vec![1; 32]]), false), // duplicate ids
+        (grk(None, vec![vec![1; 32], vec![2; 32]]), true),
     ] {
         assert_eq!(privd::validate_request(&request(1, cmd)).is_ok(), ok);
     }
+    // adopt_existing is an Admin-only argument, by presence (even at false).
+    for v in [true, false] {
+        let c = Command::GenerateRecoveryKey(pb::GenerateRecoveryKeyRequest {
+            desktop_id: ID.into(),
+            adopt_existing: Some(v),
+            ..Default::default()
+        });
+        assert_eq!(
+            privd::admin_only_argument(&c),
+            Some("generate_recovery_key.adopt_existing")
+        );
+    }
+    // The result: kind is INIT or KEYS only.
+    let result = |kind: pb::BackupJobKind| pb::Frame {
+        frame: Some(pb::frame::Frame::Response(pb::Response {
+            request_id: 1,
+            result: Some(pb::response::Result::GenerateRecoveryKey(
+                pb::GenerateRecoveryKeyResult {
+                    job_id: vec![1; 16].into(),
+                    kind: kind as i32,
+                },
+            )),
+        })),
+    };
+    assert!(privd::validate_frame(&result(pb::BackupJobKind::Init), Side::Client).is_ok());
+    assert!(privd::validate_frame(&result(pb::BackupJobKind::Keys), Side::Client).is_ok());
+    assert!(privd::validate_frame(&result(pb::BackupJobKind::Backup), Side::Client).is_err());
+    assert!(privd::validate_frame(&result(pb::BackupJobKind::Unspecified), Side::Client).is_err());
     // BeginSecretUpload: the nonce is issued for the Drive token only until 2C.
     for (kind, ok) in [
         (SecretKind::DriveToken, true),
@@ -772,8 +807,9 @@ fn every_result_variant_and_error_code_round_trips() {
             kind: BackupJobKind::Init as i32,
         }),
         R::GetRecoveryKeyBox(GetRecoveryKeyBoxResult {
-            key_id: vec![7; 32].into(),
+            rustic_key_id: vec![7; 32].into(),
             sealed: vec![8; 78].into(),
+            recipient_key_id: 0xdead_beef,
         }),
         R::BackupRun(BackupRunResult {
             job_id: vec![3; 16].into(),
@@ -2120,10 +2156,10 @@ fn backup_results_are_bounded_before_they_are_sent() {
     };
     assert!(privd::encode_message(&big, Side::Client).is_ok());
     // The new error details are known values; unknown ones are not.
-    for d in 15..=20 {
+    for d in 15..=23 {
         assert!(ErrorDetail::try_from(d).is_ok(), "{d}");
     }
-    assert!(ErrorDetail::try_from(21).is_err());
+    assert!(ErrorDetail::try_from(24).is_err());
 }
 
 #[test]

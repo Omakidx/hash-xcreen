@@ -77,6 +77,14 @@ enum ErrorDetail {
   ERROR_DETAIL_RESTORE_PENDING = 19;
   // A backup record cannot be read or written.
   ERROR_DETAIL_BACKUP_RECORD = 20;
+  // Gateway GenerateRecoveryKey while 2 or more recovery keys are live (docs/ipc.md 6.14).
+  ERROR_DETAIL_RECOVERY_KEY_LIMIT = 21;
+  // An INIT found the repository already there (GetRecoveryKeyBox of that job); an Administrator
+  // resolves it with adopt_existing.
+  ERROR_DETAIL_REPOSITORY_EXISTS = 22;
+  // keys.json says a repository exists and a job found none; an Administrator moves keys.json
+  // aside and generates a key again.
+  ERROR_DETAIL_NO_REPOSITORY = 23;
 }
 
 message Error {
@@ -489,8 +497,11 @@ message GenerateRecoveryKeyRequest {
   // Admin only (decision 42): 32-byte X25519 public key to seal the recovery key to instead of
   // the enrolled owner key.
   optional bytes recipient_public_key = 2;
-  // Admin only: at most 4 rustic key ids of 32 bytes each, removed by the KEYS job.
+  // Admin only: at most 4 distinct rustic key ids of 32 bytes each, removed by the KEYS job.
   repeated bytes remove_key_ids = 3;
+  // Admin only: the repository already exists and keys.json does not know it; run a KEYS job
+  // with the host key and adopt the repository's other key ids.
+  optional bool adopt_existing = 4;
 }
 
 // W5c-4 (docs/ipc.md 6.14), reserved until then. Class R: the answer is ciphertext.
@@ -973,10 +984,13 @@ message GenerateRecoveryKeyResult {
 }
 
 message GetRecoveryKeyBoxResult {
-  // The 32-byte rustic key id (the aad value of docs/ipc.md 34).
-  bytes key_id = 1;
-  // The base-mode box, enc || ciphertext || tag (78 bytes). Ciphertext only the owner key can open.
+  // The 32-byte rustic key id (an aad value of docs/ipc.md 34), not the u32 id of an X25519 key.
+  bytes rustic_key_id = 1;
+  // The Auth-mode box, enc || ciphertext || tag (78 bytes), made by privd for the owner key.
   bytes sealed = 2;
+  // The u32 key id of the public key the box is sealed to, so that a client can tell that its
+  // owner key changed.
+  uint32 recipient_key_id = 3;
 }
 
 // ----- Phase 2 results (section 6.14). These mirror hx.repo.v1 values so that this file stays
