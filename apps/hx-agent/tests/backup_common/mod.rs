@@ -1201,6 +1201,7 @@ impl Rig {
             recovery_gate: false,
             key_hint: false,
             on_finish: None,
+            keys_assumed: None,
         }
     }
 

@@ -122,6 +122,11 @@ pub fn start_error<H: BackupHost, E: BackupEnv>(
             ErrorDetail::BackupNotConfigured,
             "backups are not set up on this server",
         ),
+        // `GenerateRecoveryKey` plans again; any other command never sets `keys_assumed`.
+        StartError::RecordChanged => retry(
+            CmdError::unavailable("the record of keys changed; try again"),
+            0,
+        ),
         StartError::NoRecoveryKey => CmdError::precondition(
             ErrorDetail::BackupNotConfigured,
             "no recovery key has been issued and read for this desktop yet (GenerateRecoveryKey)",
@@ -353,6 +358,7 @@ async fn start_job<H: BackupHost, E: BackupEnv>(
             recovery_gate: true,
             key_hint: true,
             on_finish: None,
+            keys_assumed: None,
         })
         .await
         .map_err(|e| start_error(runner, desktop, e))?;
@@ -478,18 +484,21 @@ pub async fn backup_cancel<H: BackupHost, E: BackupEnv>(
     let want = job_filter(&r.job_id)?;
     // A key job (only `GenerateRecoveryKey` starts one) cannot be cancelled by Gateway: a
     // compromised gatewayd could cancel it after the worker added a key and repeat (ipc.md 6.14,
-    // decision 47). Whichever job the request names.
-    if ctx.role == Role::Gateway
-        && runner
-            .current(&r.desktop_id)
-            .is_some_and(|s| matches!(s.kind, JobKind::Init | JobKind::Keys))
-    {
-        return Err(CmdError::precondition(
+    // decision 47). Whichever job the request names; the runner decides under its lock.
+    let outcome = runner.cancel_job_as(&r.desktop_id, want.as_deref(), ctx.role != Role::Gateway);
+    cancel_answer(runner, ctx, outcome)
+}
+
+fn cancel_answer<H: BackupHost, E: BackupEnv>(
+    runner: &JobRunner<H, E>,
+    ctx: &Ctx,
+    outcome: CancelOutcome,
+) -> Result<Reply, CmdError> {
+    match outcome {
+        CancelOutcome::KeyJob => Err(CmdError::precondition(
             ErrorDetail::KeyJob,
             "a recovery key job is running and only an Administrator can cancel it",
-        ));
-    }
-    match runner.cancel_job(&r.desktop_id, want.as_deref()) {
+        )),
         CancelOutcome::NoJob => Ok(response::Result::BackupCancel(pb::BackupCancelResult {
             cancelled: false,
             job_id: Bytes::new(),
@@ -760,11 +769,7 @@ fn recovery_unconfirmed<H: BackupHost, E: BackupEnv>(
         return false;
     };
     let unconfirmed = !rec.has_confirmed();
-    if unconfirmed
-        && runner
-            .keys()
-            .unconfirmed_alert_due(desktop, runner.env().now_unix())
-    {
+    if unconfirmed && runner.keys().unconfirmed_alert_due(desktop) {
         runner.env().audit(&format!(
             "alert: recovery key unconfirmed desktop={desktop}"
         ));

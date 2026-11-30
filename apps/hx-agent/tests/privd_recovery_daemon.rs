@@ -762,11 +762,10 @@ async fn only_a_sealed_recovery_ack_is_accepted_and_only_by_confirm_recovery_key
 
 // ----- GetRecoveryKeyBox through the daemon --------------------------------------------------------
 
-fn box_for(job: &[u8; 16], key: &[u8; 32]) -> ReadyBox {
-    let _ = job;
+fn box_for(owner: u32, key: &[u8; 32]) -> ReadyBox {
     ReadyBox {
         rustic_key_id: *key,
-        recipient_key_id: 0x0102_0304,
+        recipient_key_id: owner,
         sealed: vec![0xCD; 78],
     }
 }
@@ -776,9 +775,11 @@ async fn the_box_is_class_r_re_readable_and_records_the_first_reader() {
     let r = rig();
     make_ready(&r).await;
     r.seed(BoxReadBy::None);
-    r.h.daemon
-        .box_store()
-        .put_ready("main", &hex(&JOB1), box_for(&JOB1, &KEY1));
+    r.h.daemon.box_store().put_ready(
+        "main",
+        &hex(&JOB1),
+        box_for(r.owner.public_key().key_id(), &KEY1),
+    );
     let get = |role: Role, job: &[u8]| {
         simple(
             &r.h,
@@ -794,7 +795,7 @@ async fn the_box_is_class_r_re_readable_and_records_the_first_reader() {
             panic!()
         };
         assert_eq!(b.rustic_key_id.as_ref(), &KEY1);
-        assert_eq!(b.recipient_key_id, 0x0102_0304);
+        assert_eq!(b.recipient_key_id, r.owner.public_key().key_id());
         assert_eq!(b.sealed.len(), 78);
     }
     assert_eq!(

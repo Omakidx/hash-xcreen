@@ -28,6 +28,7 @@ use crate::cli::privd::{PrivdConn, unexpected};
 use crate::cli::{Env, Outcome};
 use crate::privd::backup::keys::{BoxReadBy, KeysRecord, KeysStore};
 use crate::privd::backup::slot::{BackupDirs, hex, parse_hex32};
+use crate::privd::hardening;
 
 /// How long the CLI waits for the key job (the `INIT` deadline of ipc.md 32 and a margin).
 const WAIT: Duration = Duration::from_secs(35 * 60);
@@ -44,7 +45,10 @@ pub(crate) struct Args<'a> {
 }
 
 fn store(env: &Env<'_>) -> KeysStore {
-    KeysStore::new(BackupDirs::new(&env.config.state_dir))
+    KeysStore::new(
+        BackupDirs::new(&env.config.state_dir),
+        std::sync::Arc::new(crate::privd::backup::clock::SystemMono::new()),
+    )
 }
 
 fn load(keys: &KeysStore, id: &str) -> Result<Option<KeysRecord>, CliError> {
@@ -83,10 +87,28 @@ fn print_keys(env: &mut Env<'_>, rec: &KeysRecord) {
     let _ = std::io::Write::write_all(env.out, out.as_bytes());
 }
 
+/// The live keys as JSON (`--json` carries the table that the human output prints).
+fn keys_json(rec: &KeysRecord) -> serde_json::Value {
+    json!({
+        "host_key_id": rec.host_key_id,
+        "recovery_keys": rec.live().map(|k| json!({
+            "rustic_key_id": k.rustic_key_id,
+            "issued_unix": k.issued_unix,
+            "box_read_by": match k.box_read_by {
+                BoxReadBy::None => "none",
+                BoxReadBy::Gateway => "gateway",
+                BoxReadBy::Admin => "admin",
+            },
+            "confirmed": k.confirmed,
+        })).collect::<Vec<_>>(),
+        "unknown_key_ids": rec.unknown_key_ids,
+    })
+}
+
 /// The 32-byte ids `--remove` names: a full id or a unique prefix of a live recovery key or an
-/// unknown key of the record.
+/// unknown key of the record. Two names for one key are refused (decision 65 f).
 fn resolve(rec: &KeysRecord, named: &[String]) -> Result<Vec<[u8; 32]>, CliError> {
-    let mut out = Vec::new();
+    let mut out: Vec<[u8; 32]> = Vec::new();
     for n in named {
         let mut hits: Vec<&str> = rec
             .live()
@@ -96,7 +118,15 @@ fn resolve(rec: &KeysRecord, named: &[String]) -> Result<Vec<[u8; 32]>, CliError
             .collect();
         hits.dedup();
         match hits.as_slice() {
-            [one] => out.push(parse_hex32(one).ok_or_else(|| CliError::failed("a bad key id"))?),
+            [one] => {
+                let id = parse_hex32(one).ok_or_else(|| CliError::failed("a bad key id"))?;
+                if out.contains(&id) {
+                    return Err(CliError::Usage(
+                        "two of the --remove ids name the same key".into(),
+                    ));
+                }
+                out.push(id);
+            }
             [] => {
                 return Err(CliError::NotFound(
                     "no live recovery key or unknown key of this repository has that id".into(),
@@ -146,13 +176,37 @@ fn move_aside(env: &mut Env<'_>, p: &mut PrivdConn, id: &str) -> Result<Vec<Stri
         "yes",
         false,
     )?;
-    let mut moved = Vec::new();
+    let mut moved: Vec<String> = Vec::new();
     for n in present {
-        std::fs::rename(dir.join(n), dir.join(format!("{n}.old")))
-            .map_err(|e| CliError::failed(format!("cannot move {n} aside: {}", e.kind())))?;
+        if let Err(e) = std::fs::rename(dir.join(n), dir.join(format!("{n}.old"))) {
+            // Put back what was moved: a half-moved record set is worse than none.
+            for done in &moved {
+                let _ = std::fs::rename(dir.join(format!("{done}.old")), dir.join(done));
+            }
+            return Err(CliError::failed(format!(
+                "cannot move {n} aside: {}; nothing was changed",
+                e.kind()
+            )));
+        }
         moved.push(n.to_owned());
     }
     Ok(moved)
+}
+
+/// Whether `--new-repository` may run: the record says the repository is missing, or it cannot be
+/// read at all (a corrupt record must not block the remedy). It is read tolerantly (decision 63).
+fn remedy_allowed(keys: &KeysStore, id: &str) -> Result<(), CliError> {
+    match keys.load(id) {
+        Ok(Some(rec)) if rec.repository_missing => Ok(()),
+        Ok(Some(_)) => Err(CliError::failed(
+            "this desktop's record says that its repository is there; --new-repository is the remedy for a missing repository (NO_REPOSITORY) and would abandon a working one",
+        )),
+        Ok(None) => Err(CliError::failed(
+            "this desktop has no record of keys, so there is no repository to set aside; run backup recovery-key without --new-repository",
+        )),
+        // Unreadable or corrupt: allowed, the old files are only moved aside.
+        Err(_) => Ok(()),
+    }
 }
 
 /// Waits for the job's box, retrying `UNAVAILABLE` as the server says.
@@ -195,8 +249,17 @@ pub(super) fn recovery_key_cmd(env: &mut Env<'_>, a: Args<'_>) -> Result<Outcome
                 .into(),
         ));
     }
+    // Not dumpable and no core, before the key exists in this process (the binary does it at
+    // start too; a caller that is not the binary gets it here).
+    hardening::disable_dumps()
+        .map_err(|e| CliError::failed(format!("cannot harden the process: {e}")))?;
     let keys = store(env);
-    let mut record = load(&keys, a.id)?;
+    let mut record = if a.new_repository {
+        remedy_allowed(&keys, a.id)?;
+        None
+    } else {
+        load(&keys, a.id)?
+    };
     let mut moved = Vec::new();
     if a.new_repository {
         moved = move_aside(env, &mut p, a.id)?;
@@ -232,7 +295,26 @@ pub(super) fn recovery_key_cmd(env: &mut Env<'_>, a: Args<'_>) -> Result<Outcome
         .as_ref()
         .try_into()
         .map_err(|_| CliError::failed("hx-privd returned a malformed job id"))?;
-    let b = wait_for_box(&mut p, a.id, &job)?;
+    let b = match wait_for_box(&mut p, a.id, &job) {
+        Ok(b) => b,
+        Err(e) => {
+            if !moved.is_empty()
+                && matches!(&e, CliError::Remote(r) if r.detail == pb::ErrorDetail::RepositoryExists)
+            {
+                let dir = env.config.state_dir.join("backup").join(a.id);
+                let _ = std::io::Write::write_all(
+                    env.err,
+                    format!(
+                        "hx-agent: the repository exists after all; to put the old records back, move each *.old file in {} back to its name ({})\n",
+                        dir.display(),
+                        moved.join(", ")
+                    )
+                    .as_bytes(),
+                );
+            }
+            return Err(e);
+        }
+    };
     let recipient = match p.simple(Command::GetRecipientKey(pb::GetRecipientKeyRequest {}))? {
         R::GetRecipientKey(k) => RecipientPublicKey::from_bytes(&k.public_key)
             .map_err(|_| CliError::failed("hx-privd returned a malformed recipient key"))?,
@@ -270,29 +352,56 @@ pub(super) fn recovery_key_cmd(env: &mut Env<'_>, a: Args<'_>) -> Result<Outcome
     } else {
         "KEYS"
     };
-    let removed: Vec<String> = remove_ids.iter().map(|i| hex(i)).collect();
-    Ok(Outcome::ok(
-        format!(
-            "a recovery key was issued (key {short}); it was shown on the terminal only\n{}{}",
-            if removed.is_empty() {
-                String::new()
-            } else {
-                format!("removal requested for {} key(s)\n", removed.len())
-            },
-            if moved.is_empty() {
-                String::new()
-            } else {
-                format!("the old records were moved aside: {}\n", moved.join(", "))
-            }
-        ),
-        json!({
-            "issued": true,
-            "desktop": a.id,
-            "job_id": hex(&job),
-            "kind": kind,
-            "rustic_key_id": hex(&rustic),
-            "removal_requested": removed,
-            "moved_aside": moved,
-        }),
-    ))
+    // What actually happened: the record is re-read after the job (decision 60). A requested id
+    // that is still live is reported and makes the command fail.
+    let after = load(&keys, a.id).ok().flatten();
+    let removed: Vec<String> = remove_ids
+        .iter()
+        .map(|i| hex(i))
+        .filter(|id| {
+            after.as_ref().is_some_and(|r| {
+                !r.live().any(|k| k.rustic_key_id == *id) && !r.unknown_key_ids.contains(id)
+            })
+        })
+        .collect();
+    let still_live: Vec<String> = remove_ids
+        .iter()
+        .map(|i| hex(i))
+        .filter(|id| !removed.contains(id))
+        .collect();
+    let table = after.as_ref().map(keys_json).unwrap_or(json!(null));
+    let mut text =
+        format!("a recovery key was issued (key {short}); it was shown on the terminal only\n");
+    if !removed.is_empty() {
+        text.push_str(&format!("removed: {}\n", removed.join(", ")));
+    }
+    if !moved.is_empty() {
+        text.push_str(&format!(
+            "the old records were moved aside: {}\n",
+            moved.join(", ")
+        ));
+    }
+    let data = json!({
+        "issued": true,
+        "desktop": a.id,
+        "job_id": hex(&job),
+        "kind": kind,
+        "rustic_key_id": hex(&rustic),
+        "removed": removed,
+        "still_live": still_live,
+        "moved_aside": moved,
+        "keys": table,
+    });
+    if !still_live.is_empty() {
+        text.push_str(&format!(
+            "NOT removed (still live): {}\n",
+            still_live.join(", ")
+        ));
+        return Ok(Outcome {
+            text,
+            data,
+            exit: crate::cli::error::exit::FAILED,
+        });
+    }
+    Ok(Outcome::ok(text, data))
 }

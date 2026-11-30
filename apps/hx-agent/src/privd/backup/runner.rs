@@ -32,7 +32,7 @@ use super::creds::{
 use super::drive_link::{self, OpenParams};
 use super::history::{History, HistoryEntry};
 use super::host::{BackupHost, HelperPlan, HostKind};
-use super::keys::KeysStore;
+use super::keys::{KeysRecord, KeysStore};
 use super::progress::{JobProgress, cleanup_index};
 use super::recovery::{Recovery, RecoveryReport, check_run_dir};
 use super::relay::{QuotaReply, Reporter, RunEnd, Session};
@@ -115,6 +115,11 @@ pub struct JobRequest {
     pub key_hint: bool,
     /// Runs when the job has ended, inside the slot ([`FinishHook`]).
     pub on_finish: Option<FinishHook>,
+    /// `GenerateRecoveryKey` only: the `keys.json` the request was planned from (`None` for a
+    /// request that does not depend on it). Admission re-reads the record under the slot and
+    /// refuses with [`StartError::RecordChanged`] when it is not the same, so that `INIT`,
+    /// `KEYS` and adoption are decided from the record the job really runs on (decision 65).
+    pub keys_assumed: Option<Option<KeysRecord>>,
 }
 
 /// Why a job was not admitted. Nothing was created.
@@ -161,6 +166,9 @@ pub enum StartError {
     /// The backup key cannot be used.
     #[error(transparent)]
     BackupKey(#[from] CredError),
+    /// `keys.json` changed between the request's planning and its admission: plan again.
+    #[error("the record of keys changed")]
+    RecordChanged,
     /// No recovery key has been delivered for the desktop (`keys.json` is absent or no live key
     /// was read): `BACKUP_NOT_CONFIGURED`.
     #[error("no recovery key has been delivered")]
@@ -382,6 +390,8 @@ pub enum CancelOutcome {
         /// Its kind.
         kind: JobKind,
     },
+    /// The active job is a key job and the caller may not cancel one.
+    KeyJob,
     /// A job id was given and the active job has another.
     Mismatch,
     /// The active job is already cleaning up or finished: nothing to cancel.
@@ -493,6 +503,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
     ) -> Self {
         let dirs = BackupDirs::new(&cfg.state_dir);
         let dirs_for_keys = dirs.clone();
+        let mono_for_keys = mono.clone();
         let upload = Arc::new(UploadPolicy::load(dirs.clone(), mono.clone(), env.as_ref()));
         // A leftover `.old` means a replacement happened and no OpenRepo has proven it since:
         // privd may have crashed between the write and the stop of the helper.
@@ -518,7 +529,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
                 recovery_run: tokio::sync::Mutex::new(()),
                 upload,
                 quotas: Mutex::new(HashMap::new()),
-                keys: KeysStore::new(dirs_for_keys),
+                keys: KeysStore::new(dirs_for_keys, mono_for_keys),
             }),
         }
     }
@@ -875,8 +886,23 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
     /// Cancels the active job of `desktop`, of any kind, when it is `job` (32 hex digits) or
     /// when no id is given (ipc.md section 6.14). Returns at once.
     pub fn cancel_job(&self, desktop: &str, job: Option<&str>) -> CancelOutcome {
+        self.cancel_job_as(desktop, job, true)
+    }
+
+    /// [`JobRunner::cancel_job`] for a caller that may not cancel a key job (`INIT`, `KEYS`:
+    /// Gateway, ipc.md 6.14, decision 47). The kind is checked under the one lock that finds the
+    /// active job, so a key job cannot start between the check and the cancel.
+    pub fn cancel_job_as(
+        &self,
+        desktop: &str,
+        job: Option<&str>,
+        may_cancel_key_jobs: bool,
+    ) -> CancelOutcome {
         match lock(&self.inner.active).get(desktop) {
             None => CancelOutcome::NoJob,
+            Some(a) if !may_cancel_key_jobs && matches!(a.kind, JobKind::Init | JobKind::Keys) => {
+                CancelOutcome::KeyJob
+            }
             Some(a) if job.is_some_and(|j| j != a.job_id) => CancelOutcome::Mismatch,
             Some(a)
                 if {
@@ -1245,6 +1271,11 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         // The recovery key before the token, too (ipc.md section 6.14, "The precheck"): no backup is
         // ever taken into a repository whose recovery key has not been issued and read, and a
         // repository that is gone is not found again by a job.
+        if let Some(assumed) = &req.keys_assumed
+            && i.keys.load(&desktop).map_err(rec_err)? != *assumed
+        {
+            return Err(StartError::RecordChanged);
+        }
         if req.recovery_gate {
             match i.keys.load(&desktop).map_err(rec_err)? {
                 None => return Err(StartError::NoRecoveryKey),
@@ -1959,7 +1990,8 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
             Err(Failure::WorkerFailed(WorkerError::NoRepository)) if kind != JobKind::Init => {
                 note_no_repository(&i, &desktop, &job_hex);
             }
-            Ok(_) if kind != JobKind::Init => i.keys.clear_suspect(&desktop),
+            // A job that found the repository, an `INIT` that made one included.
+            Ok(_) => i.keys.clear_suspect(&desktop),
             _ => {}
         }
         // The caller's completion hook, inside the slot (decision 54).
@@ -2121,6 +2153,7 @@ fn note_no_repository<H: BackupHost, E: BackupEnv>(i: &Inner<H, E>, desktop: &st
         ));
         return;
     }
+    i.keys.clear_suspect(desktop);
     match i.keys.update(desktop, |r| {
         if let Some(r) = r {
             r.repository_missing = true;

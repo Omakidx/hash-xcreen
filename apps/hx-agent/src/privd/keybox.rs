@@ -66,6 +66,9 @@ struct Entry {
 pub struct BoxStore {
     jobs: Mutex<Vec<Entry>>,
     mono: Mutex<Arc<dyn Monotonic>>,
+    /// Test hook: make the sealing of the next boxes fail (never set in production).
+    #[cfg(any(test, feature = "test-support"))]
+    seal_fault: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for BoxStore {
@@ -84,7 +87,27 @@ impl BoxStore {
         Self {
             jobs: Mutex::new(Vec::new()),
             mono: Mutex::new(mono),
+            #[cfg(any(test, feature = "test-support"))]
+            seal_fault: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Makes sealing fail (tests only, the `test-support` feature).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_seal_fault(&self, on: bool) {
+        self.seal_fault
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn seal_fault(&self) -> bool {
+        self.seal_fault.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Production has no such fault.
+    #[cfg(not(any(test, feature = "test-support")))]
+    pub(crate) fn seal_fault(&self) -> bool {
+        false
     }
 
     /// Replaces the clock (tests).

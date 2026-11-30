@@ -44,6 +44,9 @@ pub(super) fn drive_token(env: &mut Env<'_>, desktop_id: &str) -> Result<Outcome
     // Connect first: a server that is down or a caller that is not root is told before a token is
     // typed.
     let mut p = privd(env)?;
+    // Not dumpable and no core, before the token is typed (the binary does it at start too).
+    crate::privd::hardening::disable_dumps()
+        .map_err(|e| CliError::failed(format!("cannot harden the process: {e}")))?;
     let token = env.prompt.secret(
         "Google Drive refresh token (input hidden): ",
         DRIVE_TOKEN_MAX_LEN,

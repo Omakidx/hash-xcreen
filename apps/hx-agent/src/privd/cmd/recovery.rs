@@ -22,7 +22,7 @@ use std::sync::Arc;
 use hx_crypto::recovery_key;
 use hx_crypto::sealed::{OwnerPublicKey, RecipientSecretKey, SealedKind, seal_recovery_key};
 use hx_ipc::privd::pb::{self, ErrorDetail, Role, SecretKind, response};
-use hx_ipc::repo::pb::WorkerError;
+use hx_ipc::repo::pb::{JobKind, WorkerError};
 use hx_provision::incus::Transport;
 use zeroize::Zeroizing;
 
@@ -30,7 +30,9 @@ use crate::privd::audit::role_name;
 use crate::privd::backup::creds::backup_key_present;
 use crate::privd::backup::host::BackupHost;
 use crate::privd::backup::keys::{BoxReadBy, KeysRecord};
-use crate::privd::backup::runner::{Finish, FinishHook, JobRequest, JobRunner, RepoPassword};
+use crate::privd::backup::runner::{
+    Finish, FinishHook, JobRequest, JobRunner, RepoPassword, StartError,
+};
 use crate::privd::backup::slot::{RecordError, hex, parse_hex16, parse_hex32};
 use crate::privd::backup::spec::JobSpec;
 use crate::privd::backup::{BackupEnv, Failure};
@@ -91,6 +93,8 @@ struct KeyJob {
     key: Zeroizing<Vec<u8>>,
     /// The key the box is sealed to: the owner key, or an Admin's throwaway key.
     to: OwnerPublicKey,
+    /// The job's removal list (hex ids): what the worker's report is checked against.
+    removal: Vec<String>,
 }
 
 /// `GenerateRecoveryKey` over the daemon.
@@ -164,67 +168,93 @@ pub async fn generate<H: BackupHost, E: BackupEnv>(
         ),
     };
 
-    // The record, the removal list and the rules that depend on it.
-    let rec = runner
-        .keys()
-        .load(&desktop)
-        .map_err(|e| record_err(&desktop, e))?;
-    if rec.as_ref().is_some_and(|k| k.repository_missing) {
-        return Err(CmdError::precondition(
-            ErrorDetail::NoRepository,
-            "the repository is missing; an Administrator must run hx-agent backup recovery-key --new-repository",
-        ));
-    }
-    if adopt && rec.is_some() {
-        return Err(CmdError::precondition(
-            ErrorDetail::Unspecified,
-            "adopt_existing is valid only while this desktop has no record of keys",
-        ));
-    }
-    if adopt && !r.remove_key_ids.is_empty() {
+    if r.remove_key_ids.len() > MAX_REMOVALS {
         return Err(CmdError::invalid(
-            "generate_recovery_key: adopt_existing cannot be combined with remove_key_ids",
+            "generate_recovery_key.remove_key_ids: at most 4 ids",
         ));
     }
-    let init = rec.is_none() && !adopt;
-    let removals = match &rec {
-        None if !r.remove_key_ids.is_empty() => {
-            return Err(CmdError::invalid(
-                "generate_recovery_key.remove_key_ids: this desktop has no record of keys yet",
+    // The record, the removal list and the rules that depend on it. The plan is made from the
+    // record as read here; admission re-reads it under the slot and, if it changed, the plan is
+    // made again (decision 65 b).
+    let mut attempt = 0;
+    let (handle, init) = loop {
+        attempt += 1;
+        let rec = runner
+            .keys()
+            .load(&desktop)
+            .map_err(|e| record_err(&desktop, e))?;
+        // A missing repository blocks every command but an Admin's add-only `KEYS` (decision 63).
+        if rec.as_ref().is_some_and(|k| k.repository_missing) && ctx.role != Role::Admin {
+            return Err(CmdError::precondition(
+                ErrorDetail::NoRepository,
+                "the repository is missing; an Administrator must run hx-agent backup recovery-key",
             ));
         }
-        None => Vec::new(),
-        Some(rec) => plan_removals(k.boxes, ctx.role, rec, &r, custom_recipient)?,
-    };
+        if adopt && rec.is_some() {
+            return Err(CmdError::precondition(
+                ErrorDetail::Unspecified,
+                "adopt_existing is valid only while this desktop has no record of keys",
+            ));
+        }
+        if adopt && !r.remove_key_ids.is_empty() {
+            return Err(CmdError::invalid(
+                "generate_recovery_key: adopt_existing cannot be combined with remove_key_ids",
+            ));
+        }
+        let init = rec.is_none() && !adopt;
+        let removals: Vec<String> = match &rec {
+            None if !r.remove_key_ids.is_empty() => {
+                return Err(CmdError::invalid(
+                    "generate_recovery_key.remove_key_ids: this desktop has no record of keys yet",
+                ));
+            }
+            None => Vec::new(),
+            Some(rec) => plan_removals(k.boxes, ctx.role, rec, &r, custom_recipient)?,
+        };
 
-    ctx.check_cancelled()?;
-    let key = random_key()?;
-    let hook = make_hook(k, sealer, desktop.clone(), init, adopt, &key, to);
-    let spec = if init {
-        JobSpec::Init
-    } else {
-        JobSpec::Keys {
-            add: true,
-            remove_key_ids: removals,
-            list_existing: true,
+        ctx.check_cancelled()?;
+        let key = random_key()?;
+        let hook = make_hook(
+            k,
+            Arc::clone(&sealer),
+            desktop.clone(),
+            init,
+            adopt,
+            &key,
+            to,
+            removals.clone(),
+        );
+        let spec = if init {
+            JobSpec::Init
+        } else {
+            JobSpec::Keys {
+                add: true,
+                remove_key_ids: removals.iter().filter_map(|s| parse_hex32(s)).collect(),
+                list_existing: true,
+            }
+        };
+        let started = runner
+            .start(JobRequest {
+                desktop_id: desktop.clone(),
+                spec,
+                repo_password: RepoPassword::HostBackupKey,
+                new_key_password: Some(key),
+                takeover: false,
+                folder: None,
+                progress: None,
+                require_recorded_snapshot: false,
+                recovery_gate: false,
+                key_hint: !(init || adopt),
+                on_finish: Some(hook),
+                keys_assumed: Some(rec),
+            })
+            .await;
+        match started {
+            Ok(h) => break (h, init),
+            Err(StartError::RecordChanged) if attempt < 3 => continue,
+            Err(e) => return Err(start_error(runner, &desktop, e)),
         }
     };
-    let handle = runner
-        .start(JobRequest {
-            desktop_id: desktop.clone(),
-            spec,
-            repo_password: RepoPassword::HostBackupKey,
-            new_key_password: Some(key),
-            takeover: false,
-            folder: None,
-            progress: None,
-            require_recorded_snapshot: false,
-            recovery_gate: false,
-            key_hint: !(init || adopt),
-            on_finish: Some(hook),
-        })
-        .await
-        .map_err(|e| start_error(runner, &desktop, e))?;
     runner.env().audit(&format!(
         "backup job {} requested: GenerateRecoveryKey by {} desktop={desktop}",
         handle.job_id,
@@ -251,6 +281,7 @@ fn not_configured() -> CmdError {
 
 /// The completion hook: it owns a copy of the key, the box store, privd's recipient key and a
 /// handle on the runner (for `keys.json` and the audit).
+#[allow(clippy::too_many_arguments)]
 fn make_hook<H: BackupHost, E: BackupEnv>(
     k: &KeyEnv<'_, H, E>,
     sealer: Arc<RecipientSecretKey>,
@@ -259,6 +290,7 @@ fn make_hook<H: BackupHost, E: BackupEnv>(
     adopt: bool,
     key: &Zeroizing<Vec<u8>>,
     to: OwnerPublicKey,
+    removal: Vec<String>,
 ) -> FinishHook {
     let runner = k.runner.clone();
     let boxes = Arc::clone(k.boxes);
@@ -275,6 +307,7 @@ fn make_hook<H: BackupHost, E: BackupEnv>(
             adopt,
             key,
             to,
+            removal,
         };
         finish(&runner, &boxes, &sealer, job, f)
     })
@@ -287,24 +320,25 @@ fn random_key() -> Result<Zeroizing<Vec<u8>>, CmdError> {
     Ok(recovery_key::from_entropy(&e))
 }
 
-/// The ids of the `KEYS` job's removal list, as bytes, and the rules of ipc.md 6.14 and decisions
-/// 40, 47 and 59: the cap for Gateway, the Admin's ids, the removal guard.
+/// The `KEYS` job's removal list (hex ids) and the rules of ipc.md 6.14 and decisions 40, 47, 60 and
+/// 62: the cap for Gateway, the Admin's ids first, then orphans and undelivered keys, at most 4,
+/// the removal guard.
 fn plan_removals(
     boxes: &BoxStore,
     role: Role,
     rec: &KeysRecord,
     r: &pb::GenerateRecoveryKeyRequest,
     custom_recipient: bool,
-) -> Result<Vec<[u8; 32]>, CmdError> {
+) -> Result<Vec<String>, CmdError> {
     let delivery = rec.delivery(&|j| boxes.holds(j));
-    let mut list = rec.automatic_removals(&delivery);
-    if role == Role::Gateway && (delivery.delivered >= 2 || list.len() > MAX_REMOVALS) {
+    let (counted, drain) = rec.gateway_counts(&delivery);
+    if role == Role::Gateway && (counted >= 2 || drain > MAX_REMOVALS) {
         return Err(CmdError::precondition(
             ErrorDetail::RecoveryKeyLimit,
             "too many recovery keys are outstanding; an Administrator must remove keys (hx-agent backup recovery-key --remove)",
         ));
     }
-    let mut admin_ids: Vec<String> = Vec::new();
+    let mut list: Vec<String> = Vec::new();
     for raw in &r.remove_key_ids {
         let id = hex(raw);
         let live = rec.live().any(|k| k.rustic_key_id == id);
@@ -314,9 +348,13 @@ fn plan_removals(
                 "generate_recovery_key.remove_key_ids: only a live recovery key or an unknown key of this repository can be removed, never the host key",
             ));
         }
-        admin_ids.push(id);
+        if !list.contains(&id) {
+            list.push(id);
+        }
     }
-    for id in admin_ids {
+    // The Admin's ids are never dropped (decision 60): they come first, the automatic ones fill
+    // what is left and the rest wait for the next job.
+    for id in rec.automatic_removals(&delivery) {
         if !list.contains(&id) {
             list.push(id);
         }
@@ -334,7 +372,7 @@ fn plan_removals(
             ));
         }
     }
-    Ok(list.iter().filter_map(|s| parse_hex32(s)).collect())
+    Ok(list)
 }
 
 // ----- the completion hook -------------------------------------------------------------------
@@ -360,6 +398,7 @@ fn finish<H: BackupHost, E: BackupEnv>(
         adopt,
         key,
         to,
+        removal,
     } = job;
     let keys = runner.keys();
     let env = runner.env();
@@ -422,6 +461,9 @@ fn finish<H: BackupHost, E: BackupEnv>(
         ) else {
             return fail("the worker reported a malformed key id");
         };
+        if host == new {
+            return fail("the worker reported the same key twice for a new repository");
+        }
         let mut rec = KeysRecord::new(&host, now);
         rec.add_orphan(&hex(&new));
         return issue_args(rec, &hex(&new), key);
@@ -447,6 +489,14 @@ fn finish<H: BackupHost, E: BackupEnv>(
         let [new] = added.as_slice() else {
             return fail("the worker did not report the key it added");
         };
+        if *new == hex(&opening)
+            || r.existing_key_ids
+                .iter()
+                .any(|e| e.as_ref() == &opening[..])
+            || !removed.is_empty()
+        {
+            return fail("the worker's key report breaks the rules of an adoption");
+        }
         let mut rec = KeysRecord::new(&opening, now);
         let others = key_hexes(&r.existing_key_ids);
         let _ = rec.add_unknown(&others, MAX_DISCOVERED);
@@ -454,11 +504,50 @@ fn finish<H: BackupHost, E: BackupEnv>(
         return issue_args(rec, new, key);
     }
 
-    // A regular KEYS job: first, before anything else, record what the worker did.
+    // A regular KEYS job. The worker is untrusted: its report is checked against the record and
+    // the job before anything is applied (decision 61).
     let ok = f.result.is_ok();
+    let Some(rec0) = keys.load(&desktop).ok().flatten() else {
+        return fail("the record of keys is gone");
+    };
     let existing = worker
         .filter(|w| !w.opening_key_id.is_empty())
         .map(|w| key_hexes(&w.existing_key_ids))
+        .unwrap_or_default();
+    let broken = if added.len() > 1
+        || added
+            .iter()
+            .any(|a| *a == rec0.host_key_id || rec0.knows(a))
+        || removed.iter().any(|x| !removal.contains(x))
+        || existing.contains(&rec0.host_key_id)
+    {
+        Some("the worker's key report breaks the rules of a KEYS job")
+    } else {
+        None
+    };
+    if let Some(what) = broken {
+        // Nothing is applied: keys.json stays as it was.
+        env.audit(&format!(
+            "backup job {job_hex}: {what}; keys.json is unchanged"
+        ));
+        boxes.put_failed(&desktop, &job_hex, false);
+        return if ok {
+            Some(Failure::Internal(what.to_owned()))
+        } else {
+            None
+        };
+    }
+    // First, before anything else, record what the worker did.
+    let truncated = worker.is_some_and(|w| w.existing_truncated);
+    let complete_listing = ok && !truncated && worker.is_some_and(|w| !w.opening_key_id.is_empty());
+    let present: std::collections::HashSet<String> = worker
+        .filter(|w| !w.opening_key_id.is_empty())
+        .map(|w| {
+            let mut set: std::collections::HashSet<String> = existing.iter().cloned().collect();
+            set.insert(hex(&w.opening_key_id));
+            set.extend(added.iter().cloned());
+            set
+        })
         .unwrap_or_default();
     let step1 = keys.update(&desktop, |slot| {
         let rec = slot.as_mut()?;
@@ -469,13 +558,36 @@ fn finish<H: BackupHost, E: BackupEnv>(
         for x in &removed {
             rec.mark_removed(x);
         }
-        Some(left_out)
+        let gone = if complete_listing {
+            rec.reconcile(&present)
+        } else {
+            Vec::new()
+        };
+        // A KEYS job that opened the repository proves that it is there (decision 63).
+        let found_again = ok && std::mem::take(&mut rec.repository_missing);
+        Some((left_out, gone, found_again))
     });
     match step1 {
-        Ok(Some(left_out)) => {
+        Ok(Some((left_out, gone, found_again))) => {
+            if truncated {
+                env.audit(&format!(
+                    "backup job {job_hex}: the repository's key listing was cut at {MAX_DISCOVERED} ids; the rest are not recorded"
+                ));
+            }
             if left_out > 0 {
                 env.audit(&format!(
                     "backup job {job_hex}: {left_out} other key ids found in the repository were not recorded"
+                ));
+            }
+            for g in &gone {
+                env.audit(&format!(
+                    "recovery key {g} is no longer in the repository; it was marked removed"
+                ));
+            }
+            if found_again {
+                keys.clear_suspect(&desktop);
+                env.audit(&format!(
+                    "backup job {job_hex}: the repository was found again; repository_missing is cleared"
                 ));
             }
         }
@@ -552,7 +664,11 @@ fn issue<H: BackupHost, E: BackupEnv>(
         return fail("a malformed key id");
     };
     // 2. Seal; the plaintext is dropped at once.
-    let sealed = seal_recovery_key(sealer, i.to, i.desktop, i.job_raw, &new_id, &key).ok();
+    let sealed = if boxes.seal_fault() {
+        None
+    } else {
+        seal_recovery_key(sealer, i.to, i.desktop, i.job_raw, &new_id, &key).ok()
+    };
     drop(key);
     let Some(sealed) = sealed else {
         return fail("the key could not be sealed to the owner key");
@@ -617,6 +733,16 @@ pub async fn get_box<H: BackupHost, E: BackupEnv>(
     let job = job_hex(&r.job_id)?;
     match k.boxes.get(&desktop, &job) {
         Lookup::Ready(b) => {
+            // The Admin CLI's throwaway-key box is the Admin's: a Gateway is told it is not there
+            // (decision 65 a).
+            if ctx.role != Role::Admin
+                && recipient::read_owner_key(k.owner_key)
+                    .key()
+                    .map(|o| o.key_id())
+                    != Some(b.recipient_key_id)
+            {
+                return Err(CmdError::not_found("no such recovery key box"));
+            }
             let key_hex = hex(&b.rustic_key_id);
             let role = match ctx.role {
                 Role::Admin => BoxReadBy::Admin,
@@ -662,7 +788,10 @@ pub async fn get_box<H: BackupHost, E: BackupEnv>(
         )),
         Lookup::Failed => Err(CmdError::not_found("no such recovery key box")),
         Lookup::Missing => {
-            if runner.current(&desktop).is_some_and(|s| s.job_id == job) {
+            if runner
+                .current(&desktop)
+                .is_some_and(|s| s.job_id == job && matches!(s.kind, JobKind::Init | JobKind::Keys))
+            {
                 let mut e = CmdError::unavailable("the recovery key is not ready yet");
                 e.retryable = true;
                 e.retry_after_ms = 2_000;

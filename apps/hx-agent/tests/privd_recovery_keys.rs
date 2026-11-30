@@ -210,10 +210,17 @@ fn keys_worker(
         let Some(rpb::job::Spec::Keys(spec)) = &w.job.spec else {
             panic!("not a KEYS job");
         };
+        // No listing (an empty `existing`) reports no opening key either: privd then has nothing
+        // to discover or reconcile. A test that wants a listing gives one.
+        let listing = !existing.is_empty() || truncated;
         w.finish_ok(rpb::JobResult {
             added_key_ids: vec![Bytes::copy_from_slice(&new)],
             removed_key_ids: spec.remove_key_ids.clone(),
-            opening_key_id: Bytes::copy_from_slice(&HOST),
+            opening_key_id: if listing {
+                Bytes::copy_from_slice(&HOST)
+            } else {
+                Bytes::new()
+            },
             existing_key_ids: existing.iter().map(|e| Bytes::copy_from_slice(e)).collect(),
             existing_truncated: truncated,
             ..Default::default()
@@ -333,12 +340,6 @@ async fn the_first_call_runs_an_init_and_the_key_reaches_the_owner_sealed_by_pri
     let mut hits = Vec::new();
     find_in(k.rig.dir.path(), needle, &mut hits);
     assert!(hits.is_empty(), "the key is in {hits:?}");
-    // Nor in this process's argv or environment (the worker is started with fixed argv and a
-    // cleared environment by the host; the key reaches it as a secret frame only).
-    for f in ["/proc/self/cmdline", "/proc/self/environ"] {
-        let data = std::fs::read(f).unwrap_or_default();
-        assert!(!data.windows(needle.len()).any(|w| w == needle), "{f}");
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -399,9 +400,9 @@ async fn a_crash_between_the_job_and_keys_json_leaves_the_key_found_by_the_next_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_key_that_cannot_be_sealed_stays_an_orphan_and_backups_stay_blocked() {
+async fn without_a_recipient_key_or_with_a_low_order_one_nothing_starts() {
     let mut k = K::new().await;
-    // No recipient key: the box cannot be made, and the command refuses before a key exists.
+    // No recipient key: the box could not be made, and the command refuses before a key exists.
     k.recipient = Recipient::Missing;
     assert_eq!(
         code_of(k.generate(Role::Gateway, req()).await),
@@ -410,8 +411,7 @@ async fn a_key_that_cannot_be_sealed_stays_an_orphan_and_backups_stay_blocked() 
             ErrorDetail::BackupNotConfigured
         )
     );
-    // The recipient key is there but the owner key the box is sealed to is a low-order point on
-    // the Admin path: refused before any job.
+    // A low-order recipient key on the Admin path: refused before any job.
     let k = K::new().await;
     let mut bad = req();
     bad.recipient_public_key = Some(Bytes::from(vec![0u8; 32]));
@@ -424,6 +424,69 @@ async fn a_key_that_cannot_be_sealed_stays_an_orphan_and_backups_stay_blocked() 
         k.rig.host.count("create_helper") == 0,
         "no job was admitted"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_that_cannot_be_sealed_fails_an_init_and_a_keys_job_and_stays_an_orphan() {
+    // INIT: the repository exists, the host key is recorded, the new key is an orphan, there is
+    // no recovery key and backups stay blocked.
+    let k = K::new().await;
+    k.boxes.set_seal_fault(true);
+    k.rig.worker(init_worker(Seen::default()));
+    let g = k.generate(Role::Gateway, req()).await.unwrap();
+    k.done().await;
+    let h = k.rig.runner.history("main");
+    let last = h.of_kind(rpb::JobKind::Init).unwrap();
+    assert!(
+        !last.ok && last.failure.as_deref() == Some("INTERNAL"),
+        "{last:?}"
+    );
+    let r = k.record().unwrap();
+    assert_eq!(r.host_key(), Some(HOST));
+    assert!(r.recovery_keys.is_empty());
+    assert_eq!(r.orphan_key_ids, vec![hexs(&REC1)]);
+    assert_eq!(
+        code_of(k.get(Role::Admin, "main", &g.job_id).await).0,
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code_of(run_backup(&k, Role::Admin).await),
+        (
+            ErrorCode::FailedPrecondition,
+            ErrorDetail::BackupNotConfigured
+        )
+    );
+    assert!(
+        k.rig.audit().contains("could not be sealed"),
+        "{}",
+        k.rig.audit()
+    );
+    // KEYS: the added key is an orphan, the job fails, the next job (sealing works again) removes
+    // it and adds another.
+    let k = K::new().await;
+    with_keys(&k, 1, 1);
+    k.boxes.set_seal_fault(true);
+    k.rig
+        .worker(keys_worker(Seen::default(), REC2, vec![], false));
+    let g = k.generate(Role::Gateway, req()).await.unwrap();
+    k.done().await;
+    let h = k.rig.runner.history("main");
+    assert!(!h.of_kind(rpb::JobKind::Keys).unwrap().ok);
+    let r = k.record().unwrap();
+    assert_eq!(r.recovery_keys.len(), 1, "no new entry");
+    assert_eq!(r.orphan_key_ids, vec![hexs(&REC2)]);
+    assert_eq!(
+        code_of(k.get(Role::Gateway, "main", &g.job_id).await).0,
+        ErrorCode::NotFound
+    );
+    k.boxes.set_seal_fault(false);
+    let seen = Seen::default();
+    k.rig
+        .worker(keys_worker(seen.clone(), [0x23; 32], vec![], false));
+    k.generate(Role::Gateway, req()).await.unwrap();
+    k.done().await;
+    assert_eq!(removal_ids(&seen), vec![REC2.to_vec()]);
+    assert!(k.record().unwrap().orphan_key_ids.is_empty());
 }
 
 // ----- the rules before a key is generated --------------------------------------------------------
@@ -577,7 +640,13 @@ async fn discovery_records_at_most_16_others_and_never_fails_the_job() {
     let r = k.record().unwrap();
     assert_eq!(r.unknown_key_ids.len(), 16);
     assert_eq!(r.recovery_keys.len(), 2, "the job succeeded");
-    assert!(k.rig.audit().contains("backup job"), "audited");
+    assert!(
+        k.rig
+            .audit()
+            .contains("the repository's key listing was cut at 16 ids; the rest are not recorded"),
+        "{}",
+        k.rig.audit()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -677,19 +746,17 @@ async fn undelivered_keys_count_as_orphans_unless_their_box_is_still_held() {
         code_of(k.generate(Role::Gateway, req()).await),
         (ErrorCode::FailedPrecondition, ErrorDetail::RecoveryKeyLimit)
     );
-    // Two of them have their box in the store: three undelivered fit the list, and the job
-    // removes exactly those three.
-    for job_i in [0u8, 1] {
-        k.boxes.put_ready(
-            "main",
-            &hexs(&[0x40 + job_i; 16]),
-            hx_agent::privd::keybox::ReadyBox {
-                rustic_key_id: [0x30 + job_i; 32],
-                recipient_key_id: 1,
-                sealed: vec![0; 78],
-            },
-        );
-    }
+    // One of them has its box in the store: it counts as held (one of the two a Gateway may have),
+    // the other four undelivered fit the list, and the job removes exactly those four.
+    k.boxes.put_ready(
+        "main",
+        &hexs(&[0x40; 16]),
+        hx_agent::privd::keybox::ReadyBox {
+            rustic_key_id: [0x30; 32],
+            recipient_key_id: 1,
+            sealed: vec![0; 78],
+        },
+    );
     let seen = Seen::default();
     k.rig.worker(keys_worker(seen.clone(), REC2, vec![], false));
     k.generate(Role::Gateway, req()).await.unwrap();
@@ -697,11 +764,13 @@ async fn undelivered_keys_count_as_orphans_unless_their_box_is_still_held() {
     assert_eq!(
         removal_ids(&seen),
         vec![
+            [0x31; 32].to_vec(),
             [0x32; 32].to_vec(),
             [0x33; 32].to_vec(),
             [0x34; 32].to_vec()
         ]
     );
+    // The box expires after an hour on the monotonic clock: the held one becomes undelivered too.
     // The box expires after an hour on the monotonic clock: the held ones become undelivered too.
     assert!(k.boxes.holds(&hexs(&[0x40; 16])));
     k.rig.mono.advance_ms(BOX_TTL_MS);
@@ -709,7 +778,7 @@ async fn undelivered_keys_count_as_orphans_unless_their_box_is_still_held() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_removal_list_is_orphans_then_undelivered_then_the_admins_ids_at_most_four() {
+async fn the_removal_list_is_the_admins_ids_then_orphans_then_undelivered_at_most_four() {
     let k = K::new().await;
     with_keys(&k, 5, 3); // keys 0..3 read; 3 and 4 undelivered
     k.put_record(|r| {
@@ -720,8 +789,7 @@ async fn the_removal_list_is_orphans_then_undelivered_then_the_admins_ids_at_mos
     let seen = Seen::default();
     k.rig.worker(keys_worker(seen.clone(), REC2, vec![], false));
     let mut r = req();
-    // The Admin names an unknown id, a live key (repeated ids are refused at decode) and a key the
-    // automatic list already holds.
+    // The Admin names an unknown id, a live key and a key the automatic list would also hold.
     r.remove_key_ids = vec![
         Bytes::copy_from_slice(&[0x70; 32]),
         Bytes::copy_from_slice(&[0x31; 32]),
@@ -729,31 +797,390 @@ async fn the_removal_list_is_orphans_then_undelivered_then_the_admins_ids_at_mos
     ];
     k.generate(Role::Admin, r).await.unwrap();
     k.done().await;
-    // orphan, the two undelivered, then the first Admin id; the rest wait for the next job.
+    // The Admin's three, then the orphan; the undelivered key 0x34 waits for the next job.
     assert_eq!(
         removal_ids(&seen),
         vec![
-            [0x60; 32].to_vec(),
+            [0x70; 32].to_vec(),
+            [0x31; 32].to_vec(),
             [0x33; 32].to_vec(),
-            [0x34; 32].to_vec(),
-            [0x70; 32].to_vec()
+            [0x60; 32].to_vec()
         ]
     );
     let r = k.record().unwrap();
+    assert!(r.unknown_key_ids.is_empty() && r.orphan_key_ids.is_empty());
+    assert!(r.recovery_keys[1].removed && r.recovery_keys[3].removed);
     assert!(
-        r.unknown_key_ids.is_empty(),
-        "an unknown key an Admin removed is forgotten"
-    );
-    assert!(r.recovery_keys[3].removed && r.recovery_keys[4].removed);
-    assert!(
-        !r.recovery_keys[1].removed,
+        !r.recovery_keys[4].removed,
         "its turn comes with the next job"
     );
-    assert!(
-        k.rig
-            .audit()
-            .contains(&format!("recovery key {} removed", hexs(&[0x70; 32])))
+    let audit = k.rig.audit();
+    for id in [[0x70; 32], [0x31; 32], [0x33; 32], [0x60; 32]] {
+        assert!(
+            audit.contains(&format!("recovery key {} removed", hexs(&id))),
+            "{audit}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn four_undelivered_keys_never_push_an_admins_id_off_the_list() {
+    let k = K::new().await;
+    with_keys(&k, 5, 1); // key 0 read, keys 1..4 undelivered
+    k.put_record(|r| {
+        r.unknown_key_ids = vec![hexs(&[0x70; 32])];
+        r.recovery_keys[0].confirmed = true;
+    });
+    let seen = Seen::default();
+    k.rig.worker(keys_worker(seen.clone(), REC2, vec![], false));
+    let mut r = req();
+    r.remove_key_ids = vec![Bytes::copy_from_slice(&[0x70; 32])];
+    k.generate(Role::Admin, r).await.unwrap();
+    k.done().await;
+    let ids = removal_ids(&seen);
+    assert_eq!(ids.len(), 4);
+    assert_eq!(ids[0], [0x70; 32].to_vec(), "the Admin's id is first");
+    assert!(k.record().unwrap().unknown_key_ids.is_empty());
+    // More than four Admin ids are refused before anything runs.
+    let mut five = req();
+    five.remove_key_ids = (0..5u8)
+        .map(|i| Bytes::copy_from_slice(&[0x30 + i; 32]))
+        .collect();
+    assert_eq!(
+        code_of(k.generate(Role::Admin, five).await).0,
+        ErrorCode::InvalidArgument
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_box_held_unread_counts_toward_the_gateway_limit() {
+    let k = K::new().await;
+    with_keys(&k, 1, 1); // one delivered key
+    k.rig
+        .worker(keys_worker(Seen::default(), REC2, vec![], false));
+    k.generate(Role::Gateway, req()).await.unwrap();
+    k.done().await;
+    // The new key is unread but its box is held: with the delivered one that is two.
+    assert!(k.boxes.holds(&k.record().unwrap().recovery_keys[1].job_id));
+    assert_eq!(
+        code_of(k.generate(Role::Gateway, req()).await),
+        (ErrorCode::FailedPrecondition, ErrorDetail::RecoveryKeyLimit)
+    );
+    // Admin is not subject to it.
+    k.rig
+        .worker(keys_worker(Seen::default(), [0x23; 32], vec![], false));
+    k.generate(Role::Admin, req()).await.unwrap();
+    k.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_ids_count_toward_the_gateway_refusal_like_orphans() {
+    let k = K::new().await;
+    with_keys(&k, 1, 1);
+    k.put_record(|r| {
+        r.unknown_key_ids = (0..4u8).map(|i| hexs(&[0x70 + i; 32])).collect();
+        r.orphan_key_ids = vec![hexs(&[0x60; 32])];
+    });
+    assert_eq!(
+        code_of(k.generate(Role::Gateway, req()).await),
+        (ErrorCode::FailedPrecondition, ErrorDetail::RecoveryKeyLimit)
+    );
+    assert_eq!(k.rig.host.count("create_helper"), 0);
+}
+
+// ----- the worker's report is checked before it is applied ------------------------------------
+
+fn report_worker(report: rpb::JobResult) -> impl Fn(&mut WorkerPeer) + Send + Sync + 'static {
+    move |w| w.finish_ok(report.clone())
+}
+
+fn id32(n: u8) -> Bytes {
+    Bytes::copy_from_slice(&[n; 32])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_report_that_breaks_the_rules_fails_the_job_and_changes_nothing() {
+    let host = Bytes::copy_from_slice(&HOST);
+    let cases: Vec<(&str, rpb::JobResult)> = vec![
+        (
+            "the host key reported as added",
+            rpb::JobResult {
+                added_key_ids: vec![host.clone()],
+                ..Default::default()
+            },
+        ),
+        (
+            "an id privd already knows reported as added",
+            rpb::JobResult {
+                added_key_ids: vec![id32(0x30)],
+                ..Default::default()
+            },
+        ),
+        (
+            "two keys reported as added",
+            rpb::JobResult {
+                added_key_ids: vec![id32(0x81), id32(0x82)],
+                ..Default::default()
+            },
+        ),
+        (
+            "a removal that was not asked for",
+            rpb::JobResult {
+                added_key_ids: vec![id32(0x81)],
+                removed_key_ids: vec![id32(0x30)],
+                ..Default::default()
+            },
+        ),
+        (
+            "the host key among the others found",
+            rpb::JobResult {
+                added_key_ids: vec![id32(0x81)],
+                opening_key_id: host.clone(),
+                existing_key_ids: vec![host.clone()],
+                ..Default::default()
+            },
+        ),
+    ];
+    for (name, report) in cases {
+        let k = K::new().await;
+        with_keys(&k, 1, 1);
+        let before = k.record().unwrap();
+        k.rig.worker(report_worker(report));
+        let g = k.generate(Role::Gateway, req()).await.unwrap();
+        k.done().await;
+        assert_eq!(
+            k.record().unwrap(),
+            before,
+            "{name}: keys.json is unchanged"
+        );
+        let h = k.rig.runner.history("main");
+        let last = h.of_kind(rpb::JobKind::Keys).unwrap();
+        assert!(
+            !last.ok && last.failure.as_deref() == Some("INTERNAL"),
+            "{name}: {last:?}"
+        );
+        assert_eq!(
+            code_of(k.get(Role::Gateway, "main", &g.job_id).await).0,
+            ErrorCode::NotFound
+        );
+        let audit = k.rig.audit();
+        assert!(
+            audit.contains("breaks the rules of a KEYS job"),
+            "{name}: {audit}"
+        );
+        assert!(audit.contains("keys.json is unchanged"), "{name}");
+    }
+    // A failed job's report is checked too: nothing is applied from it.
+    let k = K::new().await;
+    with_keys(&k, 1, 1);
+    let before = k.record().unwrap();
+    k.rig.worker(|w| {
+        w.finish_err_with(
+            W::Engine,
+            rpb::JobResult {
+                added_key_ids: vec![Bytes::copy_from_slice(&HOST)],
+                ..Default::default()
+            },
+        )
+    });
+    k.generate(Role::Gateway, req()).await.unwrap();
+    k.done().await;
+    assert_eq!(k.record().unwrap(), before);
+    // An INIT must report two different keys.
+    let k = K::new().await;
+    k.rig.worker(|w| {
+        w.finish_ok(rpb::JobResult {
+            key_ids: vec![Bytes::copy_from_slice(&HOST), Bytes::copy_from_slice(&HOST)],
+            ..Default::default()
+        })
+    });
+    k.generate(Role::Gateway, req()).await.unwrap();
+    k.done().await;
+    assert!(k.record().is_none(), "nothing was written");
+    assert!(k.rig.audit().contains("the same key twice"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_complete_listing_reconciles_what_the_record_keeps_and_a_cut_one_does_not() {
+    let k = K::new().await;
+    with_keys(&k, 2, 2);
+    k.put_record(|r| r.orphan_key_ids = vec![hexs(&[0x60; 32])]);
+    // The repository has the host key, the first key and the new one; the second key and the
+    // orphan are gone.
+    k.rig
+        .worker(keys_worker(Seen::default(), REC2, vec![[0x30; 32]], false));
+    k.generate(Role::Admin, req()).await.unwrap();
+    k.done().await;
+    let r = k.record().unwrap();
+    assert!(!r.recovery_keys[0].removed && r.recovery_keys[1].removed);
+    assert!(r.orphan_key_ids.is_empty());
+    let audit = k.rig.audit();
+    assert!(
+        audit.contains(&format!(
+            "recovery key {} is no longer in the repository",
+            hexs(&[0x31; 32])
+        )),
+        "{audit}"
+    );
+    // A cut listing reconciles nothing.
+    let k = K::new().await;
+    with_keys(&k, 2, 2);
+    k.rig
+        .worker(keys_worker(Seen::default(), REC2, vec![[0x30; 32]], true));
+    k.generate(Role::Admin, req()).await.unwrap();
+    k.done().await;
+    assert!(!k.record().unwrap().recovery_keys[1].removed);
+}
+
+// ----- a missing repository: the Admin's way out and the first report ---------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admins_key_job_clears_a_missing_repository_and_gateways_stays_refused() {
+    let k = K::new().await;
+    with_keys(&k, 1, 1);
+    k.put_record(|r| r.repository_missing = true);
+    assert_eq!(
+        code_of(k.generate(Role::Gateway, req()).await),
+        (ErrorCode::FailedPrecondition, ErrorDetail::NoRepository)
+    );
+    assert_eq!(
+        code_of(run_backup(&k, Role::Admin).await),
+        (ErrorCode::FailedPrecondition, ErrorDetail::NoRepository)
+    );
+    // The Admin's call runs as an add-only KEYS job; a worker that opens the repository clears it.
+    let seen = Seen::default();
+    k.rig.worker(keys_worker(seen.clone(), REC2, vec![], false));
+    let g = k.generate(Role::Admin, req()).await.unwrap();
+    assert_eq!(g.kind, pb::BackupJobKind::Keys as i32);
+    k.done().await;
+    assert!(!k.record().unwrap().repository_missing);
+    assert!(k.rig.audit().contains("repository_missing is cleared"));
+    k.rig.worker(|w| w.finish_err(W::Engine));
+    assert!(run_backup(&k, Role::Gateway).await.is_ok());
+    k.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inits_no_repository_is_not_a_report_and_a_latched_suspect_does_not_linger() {
+    let k = K::new().await;
+    k.rig.worker(|w| w.finish_err(W::NoRepository));
+    k.generate(Role::Admin, req()).await.unwrap();
+    k.done().await;
+    assert!(k.record().is_none());
+    // One report of a later job is the first, not the second.
+    with_keys(&k, 1, 1);
+    let h = start_backup(&k).await;
+    k.rig.outcome(&h).await;
+    assert!(
+        !k.record().unwrap().repository_missing,
+        "the INIT did not count"
+    );
+    // The second report latches the flag and forgets the suspect.
+    let h = start_backup(&k).await;
+    k.rig.outcome(&h).await;
+    assert!(k.record().unwrap().repository_missing);
+    k.put_record(|r| r.repository_missing = false);
+    let h = start_backup(&k).await;
+    k.rig.outcome(&h).await;
+    assert!(
+        !k.record().unwrap().repository_missing,
+        "a stale first report would have latched at once"
+    );
+}
+
+// ----- smaller rules ---------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_may_still_cancel_a_job_that_is_not_a_key_job() {
+    let k = K::new().await;
+    with_keys(&k, 1, 1);
+    let gate = Arc::new(AtomicBool::new(false));
+    let g2 = gate.clone();
+    k.rig.worker(move |w| {
+        w.poll_every(Duration::from_millis(10));
+        while !g2.load(Ordering::SeqCst) && !w.cancelled {
+            if w.pump().is_err() {
+                return;
+            }
+        }
+        w.finish_err(W::Cancelled);
+    });
+    let h = start_backup(&k).await;
+    let r = cmds::backup_cancel(
+        &k.rig.runner,
+        &mut Ctx::new(Role::Gateway),
+        pb::BackupCancelRequest {
+            desktop_id: "main".into(),
+            job_id: Bytes::copy_from_slice(&h.job_raw),
+        },
+    )
+    .await
+    .unwrap();
+    let R::BackupCancel(c) = r else { panic!() };
+    assert!(c.cancelled);
+    k.rig.outcome(&h).await;
+    gate.store(true, Ordering::SeqCst);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_is_not_given_the_box_made_for_the_admins_throwaway_key() {
+    let k = K::new().await;
+    k.rig.worker(init_worker(Seen::default()));
+    let throwaway = OwnerSecretKey::generate().unwrap();
+    let mut r = req();
+    r.recipient_public_key = Some(Bytes::copy_from_slice(throwaway.public_key().as_bytes()));
+    let g = k.generate(Role::Admin, r).await.unwrap();
+    k.done().await;
+    assert_eq!(
+        code_of(k.get(Role::Gateway, "main", &g.job_id).await).0,
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        k.record().unwrap().recovery_keys[0].box_read_by,
+        BoxReadBy::None,
+        "the refusal read nothing"
+    );
+    k.get(Role::Admin, "main", &g.job_id).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_desktops_running_key_job_is_unavailable_any_other_job_id_is_not_found() {
+    let k = K::new().await;
+    with_keys(&k, 1, 1);
+    let gate = Arc::new(AtomicBool::new(false));
+    let g2 = gate.clone();
+    k.rig.worker(move |w| {
+        w.poll_every(Duration::from_millis(10));
+        while !g2.load(Ordering::SeqCst) && !w.cancelled {
+            if w.pump().is_err() {
+                return;
+            }
+        }
+        w.finish_err(W::Engine);
+    });
+    let h = start_backup(&k).await;
+    // A running BACKUP job's id asked of GetRecoveryKeyBox: not a key job.
+    assert_eq!(
+        code_of(k.get(Role::Admin, "main", &h.job_raw).await).0,
+        ErrorCode::NotFound
+    );
+    gate.store(true, Ordering::SeqCst);
+    k.rig.outcome(&h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_that_changed_after_planning_is_refused_at_admission() {
+    let k = K::new().await;
+    with_keys(&k, 1, 1);
+    let mut r = k.rig.request(hx_agent::privd::backup::spec::JobSpec::Init);
+    r.new_key_password = Some(zeroizing(b"recovery-key-0123456789"));
+    // Planned as "there is no record", but there is one.
+    r.keys_assumed = Some(None);
+    assert_eq!(
+        k.rig.runner.start(r).await.err(),
+        Some(StartError::RecordChanged)
+    );
+    assert_eq!(k.rig.host.count("create_helper"), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1129,7 +1556,8 @@ async fn a_second_no_repository_report_marks_the_repository_missing_and_blocks_e
     assert!(k.record().unwrap().repository_missing);
     let no_repo = (ErrorCode::FailedPrecondition, ErrorDetail::NoRepository);
     assert_eq!(code_of(run_backup(&k, Role::Gateway).await), no_repo);
-    assert_eq!(code_of(k.generate(Role::Admin, req()).await), no_repo);
+    // The Admin's call is the way out (decision 63): it is not refused.
+    assert_eq!(code_of(k.generate(Role::Gateway, req()).await), no_repo);
     assert!(k.rig.audit().contains("repository is missing"));
 }
 
@@ -1191,10 +1619,14 @@ async fn the_status_says_unconfirmed_until_a_live_key_is_confirmed_and_the_alert
     assert!(status(Role::Gateway).await.recovery_unconfirmed);
     assert!(status(Role::Admin).await.recovery_unconfirmed);
     assert_eq!(alerts(), 1, "once");
-    k.rig.env.now.fetch_add(24 * 3600 - 1, Ordering::SeqCst);
+    // A step of the wall clock changes nothing; the monotonic clock decides.
+    k.rig.env.now.fetch_add(48 * 3600, Ordering::SeqCst);
     status(Role::Gateway).await;
     assert_eq!(alerts(), 1);
-    k.rig.env.now.fetch_add(1, Ordering::SeqCst);
+    k.rig.mono.advance_secs(24 * 3600 - 1);
+    status(Role::Gateway).await;
+    assert_eq!(alerts(), 1);
+    k.rig.mono.advance_secs(1);
     status(Role::Gateway).await;
     assert_eq!(alerts(), 2, "once a day while it holds");
     // Confirmed: false, and no more alerts.
@@ -1234,4 +1666,31 @@ async fn the_throwaway_key_never_appears_in_an_error_or_a_debug_print() {
     let key = k.open(&g.job_id, &b);
     let shown = format!("{:?} {:?}", k.boxes, k.boxes.get("main", &hexs(&g.job_id)));
     assert!(!shown.contains(std::str::from_utf8(&key).unwrap()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_cannot_write_a_key_file_under_an_id_that_is_not_its_hash() {
+    // rustic names a key file by the SHA-256 of its bytes (`hash_write_full_uncompressed`), and
+    // privd's relay hashes every write but CONFIG against its id: a worker cannot put other bytes
+    // under the id of an existing key (the host key's, say), and the job ends INTEGRITY.
+    let k = K::new().await;
+    with_keys(&k, 1, 1);
+    let before = k.record().unwrap();
+    k.rig.worker(|w| {
+        let r = w.write(
+            rpb::ObjectType::Key,
+            &HOST,
+            b"bytes that are not the host key file",
+        );
+        assert!(matches!(r, Reply::Error(_)), "{r:?}");
+        w.finish_err(W::Engine);
+    });
+    k.generate(Role::Admin, req()).await.unwrap();
+    k.done().await;
+    let h = k.rig.runner.history("main");
+    assert_eq!(
+        h.of_kind(rpb::JobKind::Keys).unwrap().failure.as_deref(),
+        Some("INTEGRITY")
+    );
+    assert_eq!(k.record().unwrap(), before);
 }

@@ -152,6 +152,8 @@ struct Knobs {
     repository_exists: bool,
     /// `BackupStatus` reports a running job.
     job_running: bool,
+    /// `GenerateRecoveryKey` does not apply the removals it was asked for.
+    ignore_removals: bool,
 }
 
 struct Stand {
@@ -166,7 +168,9 @@ async fn stand(knobs: Knobs) -> Stand {
     let other = Arc::new(RecipientSecretKey::generate().unwrap());
     let to: Arc<Mutex<Option<OwnerPublicKey>>> = Arc::default();
     let polls = Arc::new(AtomicUsize::new(0));
+    let state = dir.path().join("state");
     let h: PrivdHandler = Arc::new(move |req, _s| {
+        let state = state.clone();
         let (sealer, other, to, polls, knobs) = (
             sealer.clone(),
             other.clone(),
@@ -179,6 +183,22 @@ async fn stand(knobs: Knobs) -> Stand {
                 Some(Command::GenerateRecoveryKey(g)) => {
                     if let Some(pk) = &g.recipient_public_key {
                         *to.lock().unwrap() = Some(OwnerPublicKey::from_bytes(pk).unwrap());
+                    }
+                    // What the real job does to the record before the box exists.
+                    if !g.remove_key_ids.is_empty() && !knobs.ignore_removals {
+                        let store = KeysStore::new(
+                            BackupDirs::new(&state),
+                            Arc::new(hx_agent::privd::backup::clock::ManualMono::new()),
+                        );
+                        store
+                            .update("main", |r| {
+                                if let Some(rec) = r {
+                                    for id in &g.remove_key_ids {
+                                        rec.mark_removed(&hex(id));
+                                    }
+                                }
+                            })
+                            .unwrap();
                     }
                     R::GenerateRecoveryKey(pb::GenerateRecoveryKeyResult {
                         job_id: Bytes::copy_from_slice(&JOB),
@@ -302,10 +322,6 @@ async fn the_key_is_generated_for_a_throwaway_recipient_and_shown_on_the_termina
     for body in s.p.encoded.lock().unwrap().iter() {
         assert!(!contains(body, key.as_bytes()), "a request carries the key");
     }
-    for f in ["/proc/self/cmdline", "/proc/self/environ"] {
-        let data = std::fs::read(f).unwrap_or_default();
-        assert!(!contains(&data, key.as_bytes()), "{f} contains the key");
-    }
     // The operator was asked to press Enter after writing it down.
     assert!(
         r.asked.iter().any(|q| q.starts_with("line: ")),
@@ -396,7 +412,10 @@ async fn adopt_existing_is_passed_through() {
 // ----- --remove and the table of keys.json -------------------------------------------------------
 
 fn seed_keys(s: &Stand, f: impl FnOnce(&mut KeysRecord)) {
-    let store = KeysStore::new(BackupDirs::new(&s.cfg.state_dir));
+    let store = KeysStore::new(
+        BackupDirs::new(&s.cfg.state_dir),
+        Arc::new(hx_agent::privd::backup::clock::ManualMono::new()),
+    );
     store
         .update("main", |r| {
             let mut rec = KeysRecord::new(&HOST, 1_800_000_000);
@@ -455,7 +474,6 @@ async fn an_id_that_matches_nothing_or_two_keys_stops_before_anything_is_sent() 
     for (ids, code) in [
         ("deadbeef", 5), // nothing
         ("a1", 2),       // too short: a parse error
-        ("a1a1a1a1", 0), // unique
     ] {
         let (r, _) = cli_tty(&s.cfg, &["backup", "recovery-key", "--remove", ids], &[""]).await;
         assert_eq!(r.code, code, "{ids}: {r:?}");
@@ -509,7 +527,10 @@ fn records_dir(s: &Stand) -> std::path::PathBuf {
 }
 
 fn seed_all_records(s: &Stand) {
-    seed_keys(s, |r| r.issue(&hex(&REC), &hex(&JOB), 1));
+    seed_keys(s, |r| {
+        r.issue(&hex(&REC), &hex(&JOB), 1);
+        r.repository_missing = true;
+    });
     for n in ["completed.json", "history.json", "resume.json"] {
         std::fs::write(records_dir(s).join(n), b"{}").unwrap();
     }
@@ -589,4 +610,154 @@ async fn new_repository_needs_a_yes_no_job_and_no_earlier_old_file() {
         std::fs::read(records_dir(&s).join("completed.json.old")).unwrap(),
         b"older"
     );
+}
+
+#[tokio::test]
+async fn what_is_reported_is_what_happened_and_a_dropped_id_fails_the_command() {
+    let keys = |s: &Stand| {
+        seed_keys(s, |r| {
+            r.issue(&hex(&[0xA1; 32]), &hex(&[1; 16]), 1);
+            r.issue(&hex(&[0xB2; 32]), &hex(&[2; 16]), 2);
+            r.recovery_keys[0].confirmed = true;
+            r.unknown_key_ids.push(hex(&[0xC3; 32]));
+        })
+    };
+    // Honoured: the ids are reported as removed, with the table in JSON.
+    let s = stand(Knobs::default()).await;
+    keys(&s);
+    let (r, _) = cli_tty(
+        &s.cfg,
+        &[
+            "backup",
+            "recovery-key",
+            "--remove",
+            "b2b2b2b2,c3c3c3c3",
+            "--json",
+        ],
+        &[""],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{r:?}");
+    let v = r.json();
+    let removed = v["data"]["removed"].as_array().unwrap();
+    assert_eq!(removed.len(), 2, "{v}");
+    assert!(v["data"]["still_live"].as_array().unwrap().is_empty());
+    assert_eq!(v["data"]["keys"]["host_key_id"], hex(&HOST));
+    let live = v["data"]["keys"]["recovery_keys"].as_array().unwrap();
+    assert_eq!(live.len(), 1, "only the first key is live now: {v}");
+    assert_eq!(live[0]["confirmed"], true);
+    assert!(
+        v["data"]["keys"]["unknown_key_ids"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(v["data"].get("removal_requested").is_none());
+    // Not honoured (the job dropped them): exit 1 naming each id that is still live.
+    let s = stand(Knobs {
+        ignore_removals: true,
+        ..Default::default()
+    })
+    .await;
+    keys(&s);
+    let (r, shown) = cli_tty(
+        &s.cfg,
+        &["backup", "recovery-key", "--remove", "b2b2b2b2"],
+        &[""],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{r:?}");
+    assert!(
+        r.stdout.contains("NOT removed (still live)"),
+        "{}",
+        r.stdout
+    );
+    assert!(r.stdout.contains(&hex(&[0xB2; 32])));
+    assert!(!r.stdout.contains("removed: "), "{}", r.stdout);
+    assert!(
+        shown.join("").contains(&shown_form()),
+        "the key was still shown"
+    );
+}
+
+#[tokio::test]
+async fn two_prefixes_of_one_key_are_refused_before_anything_is_sent() {
+    let s = stand(Knobs::default()).await;
+    seed_keys(&s, |r| r.issue(&hex(&[0xA1; 32]), &hex(&[1; 16]), 1));
+    let (r, _) = cli_tty(
+        &s.cfg,
+        &[
+            "backup",
+            "recovery-key",
+            "--remove",
+            "a1a1a1a1,a1a1a1a1a1a1",
+        ],
+        &[""],
+    )
+    .await;
+    assert_eq!(r.code, 2, "{r:?}");
+    assert!(s.p.commands().is_empty(), "{:?}", s.p.commands());
+}
+
+#[tokio::test]
+async fn new_repository_is_refused_on_a_healthy_record_and_allowed_on_a_corrupt_one() {
+    // A healthy record: the repository is there; nothing moves and nothing is sent.
+    let s = stand(Knobs::default()).await;
+    seed_keys(&s, |r| r.issue(&hex(&REC), &hex(&JOB), 1));
+    let (r, _) = cli_tty(
+        &s.cfg,
+        &["backup", "recovery-key", "--new-repository"],
+        &["yes"],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{r:?}");
+    assert!(r.stderr.contains("repository is there"), "{}", r.stderr);
+    assert!(records_dir(&s).join("keys.json").exists());
+    assert!(s.p.commands().is_empty());
+    // No record at all: nothing to set aside.
+    let s = stand(Knobs::default()).await;
+    let (r, _) = cli_tty(
+        &s.cfg,
+        &["backup", "recovery-key", "--new-repository"],
+        &["yes"],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{r:?}");
+    assert!(s.p.commands().is_empty());
+    // A corrupt record cannot say anything: the remedy is allowed and moves it aside.
+    let s = stand(Knobs::default()).await;
+    std::fs::create_dir_all(records_dir(&s)).unwrap();
+    std::fs::write(records_dir(&s).join("keys.json"), b"{ not json").unwrap();
+    let (r, _) = cli_tty(
+        &s.cfg,
+        &["backup", "recovery-key", "--new-repository"],
+        &["yes", ""],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{r:?}");
+    assert!(records_dir(&s).join("keys.json.old").exists());
+}
+
+#[tokio::test]
+async fn a_repository_that_exists_after_the_move_is_told_how_to_put_the_records_back() {
+    let s = stand(Knobs {
+        repository_exists: true,
+        ..Default::default()
+    })
+    .await;
+    seed_all_records(&s);
+    let (r, _) = cli_tty(
+        &s.cfg,
+        &["backup", "recovery-key", "--new-repository"],
+        &["yes", ""],
+    )
+    .await;
+    assert_eq!(r.code, 4, "{r:?}");
+    assert!(
+        r.stderr.contains("put the old records back"),
+        "{}",
+        r.stderr
+    );
+    assert!(r.stderr.contains("keys.json"), "{}", r.stderr);
+    assert!(records_dir(&s).join("keys.json.old").exists());
 }

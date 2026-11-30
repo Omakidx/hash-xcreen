@@ -13,14 +13,15 @@
 //! reset.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use super::slot::{
-    BackupDirs, FORMAT, RecordError, hex, parse_hex16, parse_hex32, read_strict, write_record,
-};
+use super::clock::Monotonic;
+use super::slot::{BackupDirs, FORMAT, RecordError, hex, parse_hex16, parse_hex32, read_strict};
 
 /// Who first read a recovery key's box through `GetRecoveryKeyBox`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,11 +73,16 @@ pub struct KeysRecord {
     pub repository_missing: bool,
 }
 
-/// Recovery keys by delivery (ipc.md section 2.3, decision 59).
+/// The most ids `unknown_key_ids` holds in all (decision 62).
+pub const MAX_UNKNOWN: usize = 64;
+
+/// Recovery keys by delivery (ipc.md section 2.3, decisions 59 and 62).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Delivery {
     /// Live keys whose box was read by either role.
     pub delivered: usize,
+    /// Live keys that are unread but whose box is still in the in-memory store.
+    pub held: usize,
     /// Live keys that are unread and whose box is not in the in-memory store.
     pub undelivered: Vec<String>,
 }
@@ -134,11 +140,23 @@ impl KeysRecord {
         for k in self.live() {
             if k.box_read_by != BoxReadBy::None {
                 d.delivered += 1;
-            } else if !box_is_held(&k.job_id) {
+            } else if box_is_held(&k.job_id) {
+                d.held += 1;
+            } else {
                 d.undelivered.push(k.rustic_key_id.clone());
             }
         }
         d
+    }
+
+    /// What a Gateway call is counted against (decision 62): the live keys that are not
+    /// undelivered, and the ids a job cannot drain for it (orphans, undelivered keys and unknown
+    /// ids together).
+    pub fn gateway_counts(&self, d: &Delivery) -> (usize, usize) {
+        (
+            d.delivered + d.held,
+            self.orphan_key_ids.len() + d.undelivered.len() + self.unknown_key_ids.len(),
+        )
     }
 
     /// The ids the next `KEYS` job removes first: the orphans in recorded order, then the
@@ -146,7 +164,8 @@ impl KeysRecord {
     pub fn automatic_removals(&self, delivery: &Delivery) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for id in self.orphan_key_ids.iter().chain(&delivery.undelivered) {
-            if !out.contains(id) {
+            // The host key is never removable, whatever the record says.
+            if *id != self.host_key_id && !out.contains(id) {
                 out.push(id.clone());
             }
         }
@@ -174,9 +193,10 @@ impl KeysRecord {
         }
     }
 
-    /// Records ids found by a listing as unknown (at most `room` of the ones nothing knows yet);
-    /// returns how many were left out.
+    /// Records ids found by a listing as unknown (at most `room` of the ones nothing knows yet, and
+    /// never more than [`MAX_UNKNOWN`] in all); returns how many were left out.
     pub fn add_unknown(&mut self, ids: &[String], room: usize) -> usize {
+        let room = room.min(MAX_UNKNOWN.saturating_sub(self.unknown_key_ids.len()));
         let mut left_out = 0;
         let mut taken = 0;
         for id in ids {
@@ -205,6 +225,25 @@ impl KeysRecord {
         self.unknown_key_ids.retain(|k| k != id);
     }
 
+    /// Marks removed every live recovery key and forgets every orphan that is not in `present`
+    /// (a complete listing, decision 64); returns the ids it changed.
+    pub fn reconcile(&mut self, present: &HashSet<String>) -> Vec<String> {
+        let mut gone: Vec<String> = Vec::new();
+        for k in &mut self.recovery_keys {
+            if !k.removed && !present.contains(&k.rustic_key_id) {
+                k.removed = true;
+                gone.push(k.rustic_key_id.clone());
+            }
+        }
+        for id in &self.orphan_key_ids {
+            if !present.contains(id) {
+                gone.push(id.clone());
+            }
+        }
+        self.orphan_key_ids.retain(|id| present.contains(id));
+        gone
+    }
+
     /// Turns the orphan `id` (a key a job added) into a recovery key entry, after its box was
     /// sealed.
     pub fn issue(&mut self, id: &str, job_id: &str, now: u64) {
@@ -226,8 +265,10 @@ pub struct KeysStore {
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// The first `NO_REPOSITORY` report of a job, per desktop (in memory, decision 56).
     suspects: Mutex<HashSet<String>>,
-    /// When `recovery_unconfirmed` was last audited, per desktop (in memory, decision 57).
+    /// When `recovery_unconfirmed` was last audited, per desktop, on the monotonic clock (in
+    /// memory, decisions 57 and 65).
     unconfirmed_alert: Mutex<HashMap<String, u64>>,
+    mono: Arc<dyn Monotonic>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -237,10 +278,38 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// The alert of decision 57 is audited at most this often per desktop.
 pub const UNCONFIRMED_ALERT_EVERY_S: u64 = 24 * 3600;
 
+/// Writes `bytes` to `path` atomically like `state::write_atomic`, except that a failure to sync the
+/// directory **after** the rename is a warning: the new record is the record (decision 65 d).
+fn write_keys(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no directory"))?;
+    let tmp = dir.join("keys.json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)?;
+    if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        crate::privd::log::warn(&format!(
+            "keys.json: the directory sync after the rename failed: {:?}",
+            e.kind()
+        ));
+    }
+    Ok(())
+}
+
 impl KeysStore {
     /// A store over the runner's directories.
-    pub fn new(dirs: BackupDirs) -> Self {
+    pub fn new(dirs: BackupDirs, mono: Arc<dyn Monotonic>) -> Self {
         Self {
+            mono,
             dirs,
             locks: Mutex::new(HashMap::new()),
             suspects: Mutex::new(HashSet::new()),
@@ -276,7 +345,11 @@ impl KeysStore {
                 what: "keys.json",
                 source,
             })?;
-        write_record(&self.path(desktop)?, "keys.json", rec)
+        let bytes = serde_json::to_vec(rec).map_err(|_| RecordError::Corrupt("keys.json"))?;
+        write_keys(&self.path(desktop)?, &bytes).map_err(|source| RecordError::Io {
+            what: "keys.json",
+            source,
+        })
     }
 
     /// Runs `f` on the record under the desktop's mutex and writes the result when it changed. `f`
@@ -315,12 +388,13 @@ impl KeysStore {
         lock(&self.suspects).remove(desktop);
     }
 
-    /// Whether the alert of decision 57 is due at `now` for `desktop`; if so it is recorded as
-    /// sent.
-    pub fn unconfirmed_alert_due(&self, desktop: &str, now: u64) -> bool {
+    /// Whether the alert of decision 57 is due for `desktop` on the monotonic clock; if so it is
+    /// recorded as sent.
+    pub fn unconfirmed_alert_due(&self, desktop: &str) -> bool {
+        let now = self.mono.now_ms();
         let mut m = lock(&self.unconfirmed_alert);
         match m.get(desktop) {
-            Some(t) if now.saturating_sub(*t) < UNCONFIRMED_ALERT_EVERY_S => false,
+            Some(t) if now.saturating_sub(*t) < UNCONFIRMED_ALERT_EVERY_S * 1000 => false,
             _ => {
                 m.insert(desktop.to_owned(), now);
                 true
@@ -337,7 +411,10 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let d = BackupDirs::new(t.path());
         d.ensure_desktop_dir("main").unwrap();
-        (t, KeysStore::new(d))
+        (
+            t,
+            KeysStore::new(d, Arc::new(crate::privd::backup::clock::ManualMono::new())),
+        )
     }
 
     fn id(n: u8) -> String {
@@ -490,10 +567,71 @@ mod tests {
         assert!(s.note_no_repository("main"), "the second does");
         s.clear_suspect("main");
         assert!(!s.note_no_repository("main"));
-        assert!(s.unconfirmed_alert_due("main", 1_000));
-        assert!(!s.unconfirmed_alert_due("main", 1_000 + UNCONFIRMED_ALERT_EVERY_S - 1));
-        assert!(s.unconfirmed_alert_due("main", 1_000 + UNCONFIRMED_ALERT_EVERY_S));
-        assert!(s.unconfirmed_alert_due("other", 1_000), "per desktop");
+    }
+
+    #[test]
+    fn the_daily_alert_runs_on_the_monotonic_clock() {
+        let t = tempfile::tempdir().unwrap();
+        let mono = Arc::new(crate::privd::backup::clock::ManualMono::new());
+        let s = KeysStore::new(BackupDirs::new(t.path()), mono.clone());
+        assert!(s.unconfirmed_alert_due("main"));
+        mono.advance_secs(UNCONFIRMED_ALERT_EVERY_S - 1);
+        assert!(!s.unconfirmed_alert_due("main"));
+        mono.advance_secs(1);
+        assert!(s.unconfirmed_alert_due("main"));
+        assert!(s.unconfirmed_alert_due("other"), "per desktop");
+    }
+
+    #[test]
+    fn the_host_key_is_never_on_an_automatic_list() {
+        let mut r = KeysRecord::new(&[1; 32], 1);
+        r.orphan_key_ids = vec![id(1), id(9)];
+        let d = r.delivery(&|_| false);
+        assert_eq!(r.automatic_removals(&d), vec![id(9)]);
+    }
+
+    #[test]
+    fn a_complete_listing_reconciles_what_the_record_keeps() {
+        let mut r = KeysRecord::new(&[1; 32], 1);
+        r.issue(&id(2), &hex(&[1; 16]), 1);
+        r.issue(&id(3), &hex(&[2; 16]), 1);
+        r.orphan_key_ids = vec![id(4), id(5)];
+        let present: HashSet<String> = [id(1), id(3), id(5)].into_iter().collect();
+        let gone = r.reconcile(&present);
+        assert_eq!(gone, vec![id(2), id(4)]);
+        assert!(r.recovery_keys[0].removed && !r.recovery_keys[1].removed);
+        assert_eq!(r.orphan_key_ids, vec![id(5)]);
+    }
+
+    #[test]
+    fn unknown_ids_are_bounded_in_all_and_count_toward_the_gateway_limit() {
+        let mut r = KeysRecord::new(&[1; 32], 1);
+        let found: Vec<String> = (0..80u8).map(|i| id(100 + i)).collect();
+        let mut left = 0;
+        for chunk in found.chunks(16) {
+            left += r.add_unknown(chunk, 16);
+        }
+        assert_eq!(r.unknown_key_ids.len(), MAX_UNKNOWN);
+        assert_eq!(left, 80 - MAX_UNKNOWN);
+        let d = r.delivery(&|_| false);
+        assert_eq!(r.gateway_counts(&d), (0, MAX_UNKNOWN));
+        // Held boxes count toward the first number, undelivered keys toward the second.
+        r.issue(&id(2), &hex(&[1; 16]), 1);
+        r.issue(&id(3), &hex(&[2; 16]), 1);
+        let d = r.delivery(&|j| j == hex(&[1; 16]));
+        assert_eq!(d.held, 1);
+        assert_eq!(r.gateway_counts(&d), (1, MAX_UNKNOWN + 1));
+    }
+
+    #[test]
+    fn a_failed_directory_sync_after_the_rename_is_not_an_error() {
+        // The write itself is exercised by the round trip above; here the rename must have
+        // happened before any sync, so a record written once is the record.
+        let (_t, s) = dirs();
+        s.update("main", |r| *r = Some(KeysRecord::new(&[1; 32], 1)))
+            .unwrap();
+        assert!(s.path("main").unwrap().exists());
+        assert!(!s.path("main").unwrap().with_extension("json.tmp").exists());
     }
 
     #[test]
