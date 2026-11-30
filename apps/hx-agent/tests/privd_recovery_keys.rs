@@ -333,6 +333,12 @@ async fn the_first_call_runs_an_init_and_the_key_reaches_the_owner_sealed_by_pri
     let mut hits = Vec::new();
     find_in(k.rig.dir.path(), needle, &mut hits);
     assert!(hits.is_empty(), "the key is in {hits:?}");
+    // Nor in this process's argv or environment (the worker is started with fixed argv and a
+    // cleared environment by the host; the key reaches it as a secret frame only).
+    for f in ["/proc/self/cmdline", "/proc/self/environ"] {
+        let data = std::fs::read(f).unwrap_or_default();
+        assert!(!data.windows(needle.len()).any(|w| w == needle), "{f}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
