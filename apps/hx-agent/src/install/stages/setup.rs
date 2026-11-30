@@ -423,7 +423,7 @@ pub fn backup_run(ctx: &mut Ctx<'_>) -> Result<Outcome> {
             // nothing to do, so it is not work and records no digest.
             if ctx.mode.builds_desktop() {
                 ctx.progress
-                    .human_out("\nBackups are configured: a Google Drive token is stored.\n");
+                    .human_out("\nThe Google Drive token is stored; backups start once a recovery key has been issued and read.\n");
             }
             Ok(Outcome::Skipped)
         }

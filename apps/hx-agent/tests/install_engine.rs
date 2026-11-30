@@ -1814,7 +1814,8 @@ fn a_rerun_without_a_token_reports_a_stored_credential_and_only_defers_when_ther
     assert_eq!(m.state().unwrap().stages["backup"].state, "skipped");
     assert_eq!(m.state().unwrap().drive_token_sha256, "");
     let said = String::from_utf8_lossy(&m.err).into_owned();
-    assert!(said.contains("Backups are configured"), "{said}");
+    assert!(said.contains("Google Drive token is stored"), "{said}");
+    assert!(said.contains("recovery key"), "{said}");
     assert!(
         said.contains("already installed"),
         "it was not counted as work: {said}"

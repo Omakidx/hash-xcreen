@@ -493,7 +493,8 @@ fn validate_result(r: &pb::JobResult) -> Check {
 
 /// Whether a `JobResult` has the shape its job `kind` allows (what [`validate_frame`] cannot know):
 /// `snapshot_id` exactly for a successful `BACKUP`, `manifest` exactly for a successful
-/// `RESTORE_PLAN`, `snapshots` only for `SNAPSHOTS`, `key_ids` only for `INIT` and `KEYS`.
+/// `RESTORE_PLAN`, `snapshots` only for `SNAPSHOTS`, `key_ids` only for a successful `INIT` (a `KEYS` job reports
+/// `added_key_ids` and `removed_key_ids`, ipc.md decision 53).
 pub fn check_result_shape(kind: pb::JobKind, r: &pb::JobResult) -> Check {
     use pb::JobKind as K;
     require(
@@ -509,7 +510,7 @@ pub fn check_result_shape(kind: pb::JobKind, r: &pb::JobResult) -> Check {
         "result.snapshots: does not match the job kind",
     )?;
     require(
-        r.key_ids.is_empty() || (kind == K::Keys || (r.ok && kind == K::Init)),
+        r.key_ids.is_empty() || (r.ok && kind == K::Init),
         "result.key_ids: does not match the job kind",
     )?;
     require(

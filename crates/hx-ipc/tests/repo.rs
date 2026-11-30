@@ -1022,11 +1022,9 @@ fn job_result_shape_follows_the_job_kind() {
             let empty = r.snapshot_id.is_empty()
                 && r.manifest.is_empty()
                 && r.snapshots.is_empty()
-                && r.key_ids.is_empty();
-            if !empty
-                && !(kind == JobKind::Keys && other == JobKind::Init)
-                && !(kind == JobKind::Init && other == JobKind::Keys)
-            {
+                && r.key_ids.is_empty()
+                && r.added_key_ids.is_empty();
+            if !empty {
                 assert!(
                     shape(kind, &r).is_err(),
                     "{other:?} result for a {kind:?} job"
@@ -1037,13 +1035,26 @@ fn job_result_shape_follows_the_job_kind() {
     // A successful BACKUP needs its snapshot; a successful RESTORE_PLAN its manifest.
     assert!(shape(JobKind::Backup, &ok_result()).is_err());
     assert!(shape(JobKind::RestorePlan, &ok_result()).is_err());
-    // A failed KEYS job reports the keys it added; no other failed kind carries key ids.
+    // A failed KEYS job reports the keys it added; no other failed kind carries key ids, and
+    // `key_ids` itself is for a successful INIT only.
     let failed_keys = pb::JobResult {
         ok: false,
         error: 1,
+        added_key_ids: vec![id(1)],
+        ..Default::default()
+    };
+    let old_form = pb::JobResult {
+        ok: true,
         key_ids: vec![id(1)],
         ..Default::default()
     };
+    for kind in KINDS {
+        assert_eq!(
+            shape(kind, &old_form).is_ok(),
+            kind == JobKind::Init,
+            "{kind:?}"
+        );
+    }
     for kind in KINDS {
         assert_eq!(
             shape(kind, &failed_keys).is_ok(),
