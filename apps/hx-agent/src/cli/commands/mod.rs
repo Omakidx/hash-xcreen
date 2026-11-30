@@ -17,6 +17,7 @@ mod logs;
 mod pairing;
 mod pin;
 mod port_rule;
+mod recovery;
 mod setup;
 mod snapshots;
 mod status;
@@ -134,6 +135,20 @@ pub(crate) fn dispatch(env: &mut Env<'_>, cmd: Cmd) -> Result<Option<Outcome>, C
         Cmd::PortRuleApply => some(port_rule::run(env)),
         Cmd::OwnerEnrol { key, replace } => some(credentials::owner_enrol(env, key, replace)),
         Cmd::BackupDriveToken { id } => some(credentials::drive_token(env, &id)),
+        Cmd::BackupRecoveryKey {
+            id,
+            remove,
+            adopt,
+            new_repository,
+        } => some(recovery::recovery_key_cmd(
+            env,
+            recovery::Args {
+                id: &id,
+                remove: &remove,
+                adopt,
+                new_repository,
+            },
+        )),
         // Handled before the dispatch (their own output and exit codes).
         Cmd::Install(_) | Cmd::InternalEmptyDir { .. } => Ok(None),
     }

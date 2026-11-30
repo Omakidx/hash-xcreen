@@ -123,7 +123,6 @@ fn drive_token_takes_only_a_desktop_option_and_refuses_every_way_to_pass_the_tok
     assert!(!e.message().contains(canary), "{}", e.message());
     for bad in [
         &["backup"][..],
-        &["backup", "recovery-key"],
         &["backup", "drive-token", "--desktop", "Bad Id"],
         &["backup", "drive-token", "--desktop"],
     ] {

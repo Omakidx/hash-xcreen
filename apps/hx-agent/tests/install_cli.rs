@@ -30,6 +30,7 @@ fn config(dir: &Path) -> Config {
             iterations: 1,
             parallelism: 1,
         },
+        state_dir: dir.join("state"),
     }
 }
 
