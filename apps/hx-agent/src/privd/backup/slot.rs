@@ -220,7 +220,7 @@ pub fn parse_kind(name: &str) -> Option<JobKind> {
     .find(|k| kind_name(*k) == name)
 }
 
-fn read_strict<T: for<'de> Deserialize<'de>>(
+pub(super) fn read_strict<T: for<'de> Deserialize<'de>>(
     path: &Path,
     what: &'static str,
 ) -> Result<Option<T>, RecordError> {
@@ -236,7 +236,11 @@ fn read_strict<T: for<'de> Deserialize<'de>>(
         .map_err(|_| RecordError::Corrupt(what))
 }
 
-fn write_record<T: Serialize>(path: &Path, what: &'static str, v: &T) -> Result<(), RecordError> {
+pub(super) fn write_record<T: Serialize>(
+    path: &Path,
+    what: &'static str,
+    v: &T,
+) -> Result<(), RecordError> {
     let bytes = serde_json::to_vec(v).map_err(|_| RecordError::Corrupt(what))?;
     write_atomic(path, &bytes, 0o600).map_err(io_err(what))
 }

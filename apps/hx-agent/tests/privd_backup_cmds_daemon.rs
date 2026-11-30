@@ -375,9 +375,6 @@ async fn the_commands_that_stay_reserved_still_answer_unimplemented() {
     for c in [
         Command::SetBackupSchedule(Default::default()),
         Command::RestoreConfirm(Default::default()),
-        Command::GenerateRecoveryKey(Default::default()),
-        Command::GetRecoveryKeyBox(Default::default()),
-        Command::ConfirmRecoveryKey(Default::default()),
     ] {
         let r = call(&h, Role::Gateway, c).await;
         assert_eq!(err(&r).code(), ErrorCode::Unimplemented, "{r:?}");

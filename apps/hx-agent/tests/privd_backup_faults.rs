@@ -149,6 +149,7 @@ async fn every_job_kind_has_its_deadline_and_a_deadline_is_a_cancel() {
             JobSpec::Keys {
                 add: false,
                 remove_key_ids: vec![],
+                list_existing: false,
             },
             false,
             10 * 60,

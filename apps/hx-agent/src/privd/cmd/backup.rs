@@ -122,6 +122,14 @@ pub fn start_error<H: BackupHost, E: BackupEnv>(
             ErrorDetail::BackupNotConfigured,
             "backups are not set up on this server",
         ),
+        StartError::NoRecoveryKey => CmdError::precondition(
+            ErrorDetail::BackupNotConfigured,
+            "no recovery key has been issued and read for this desktop yet (GenerateRecoveryKey)",
+        ),
+        StartError::NoRepository => CmdError::precondition(
+            ErrorDetail::NoRepository,
+            "the repository is missing; an Administrator must run hx-agent backup recovery-key --new-repository",
+        ),
         StartError::ResumePending => CmdError::precondition(
             ErrorDetail::RestorePending,
             "a restore target is kept; discard it first",
@@ -340,6 +348,11 @@ async fn start_job<H: BackupHost, E: BackupEnv>(
             folder: None,
             progress: None,
             require_recorded_snapshot,
+            // The precheck of ipc.md 6.14: no job of these commands runs while no recovery key is
+            // delivered; the hint names the host key's id (decision 55).
+            recovery_gate: true,
+            key_hint: true,
+            on_finish: None,
         })
         .await
         .map_err(|e| start_error(runner, desktop, e))?;
@@ -463,6 +476,19 @@ pub async fn backup_cancel<H: BackupHost, E: BackupEnv>(
 ) -> Result<Reply, CmdError> {
     known(runner, &r.desktop_id)?;
     let want = job_filter(&r.job_id)?;
+    // A key job (only `GenerateRecoveryKey` starts one) cannot be cancelled by Gateway: a
+    // compromised gatewayd could cancel it after the worker added a key and repeat (ipc.md 6.14,
+    // decision 47). Whichever job the request names.
+    if ctx.role == Role::Gateway
+        && runner
+            .current(&r.desktop_id)
+            .is_some_and(|s| matches!(s.kind, JobKind::Init | JobKind::Keys))
+    {
+        return Err(CmdError::precondition(
+            ErrorDetail::KeyJob,
+            "a recovery key job is running and only an Administrator can cancel it",
+        ));
+    }
     match runner.cancel_job(&r.desktop_id, want.as_deref()) {
         CancelOutcome::NoJob => Ok(response::Result::BackupCancel(pb::BackupCancelResult {
             cancelled: false,
@@ -681,6 +707,7 @@ pub async fn backup_status<H: BackupHost, E: BackupEnv>(
         Err(_) => (0, 0),
     };
     let backoff = runner.backoff(desktop);
+    let recovery_unconfirmed = recovery_unconfirmed(runner, desktop);
     Ok(response::Result::BackupStatus(pb::BackupStatusResult {
         current: current.as_ref().map(job_of_status),
         last: history
@@ -719,8 +746,30 @@ pub async fn backup_status<H: BackupHost, E: BackupEnv>(
         watch_ended_by_time: ended_by_time,
         last_verified_unix: history.verified.map_or(0, |v| v.time_unix),
         last_verified_read_data_percent: history.verified.map_or(0, |v| v.read_data_percent),
-        recovery_unconfirmed: false,
+        recovery_unconfirmed,
     }))
+}
+
+/// Whether the desktop has a record of keys and no live recovery key the owner confirmed
+/// (decision 57). The alert line is written by the call that finds it, at most once a day.
+fn recovery_unconfirmed<H: BackupHost, E: BackupEnv>(
+    runner: &JobRunner<H, E>,
+    desktop: &str,
+) -> bool {
+    let Ok(Some(rec)) = runner.keys().load(desktop) else {
+        return false;
+    };
+    let unconfirmed = !rec.has_confirmed();
+    if unconfirmed
+        && runner
+            .keys()
+            .unconfirmed_alert_due(desktop, runner.env().now_unix())
+    {
+        runner.env().audit(&format!(
+            "alert: recovery key unconfirmed desktop={desktop}"
+        ));
+    }
+    unconfirmed
 }
 
 /// `RestoreStatus` (class R), with the watch of ipc.md section 6.14 (it follows the active job

@@ -442,6 +442,18 @@ impl WorkerPeer {
         self.p.send(F::Bye(pb::Bye {})).unwrap();
     }
 
+    /// A failed result that also reports what a `KEYS` job had done before it failed.
+    pub fn finish_err_with(&mut self, e: pb::WorkerError, rest: pb::JobResult) {
+        self.p
+            .send(F::Result(pb::JobResult {
+                ok: false,
+                error: e as i32,
+                ..rest
+            }))
+            .unwrap();
+        self.p.send(F::Bye(pb::Bye {})).unwrap();
+    }
+
     /// Pumps until a `Cancel` has arrived (or the link ends).
     pub fn wait_cancel(&mut self) {
         self.poll_every(Duration::from_millis(20));
@@ -1124,6 +1136,15 @@ impl Rig {
         let host = FakeHost::new(cfg.run_dir.clone());
         let drive = start_drive(cfg.drive_socket.clone());
         let runner = JobRunner::new(cfg.clone(), host.clone(), env.clone(), mono.clone());
+        // Every desktop has a delivered and confirmed recovery key, as after the first
+        // `GenerateRecoveryKey` (ipc.md 6.14): the commands that start jobs refuse without one.
+        // The tests of the recovery key itself remove it with `Rig::forget_keys`.
+        for d in desktops {
+            runner
+                .keys()
+                .update(d, |r| *r = Some(delivered_keys()))
+                .unwrap();
+        }
         Self {
             dir,
             mono,
@@ -1177,6 +1198,9 @@ impl Rig {
             folder: None,
             progress: None,
             require_recorded_snapshot: false,
+            recovery_gate: false,
+            key_hint: false,
+            on_finish: None,
         }
     }
 
@@ -1270,6 +1294,21 @@ impl Rig {
     pub fn desktop_dir(&self) -> PathBuf {
         self.cfg.state_dir.join("backup/main")
     }
+
+    /// Removes `keys.json` of `main`: no recovery key has been issued.
+    pub fn forget_keys(&self) {
+        let _ = std::fs::remove_file(self.desktop_dir().join("keys.json"));
+    }
+}
+
+/// A `keys.json` with one live recovery key that was read and confirmed.
+pub fn delivered_keys() -> hx_agent::privd::backup::keys::KeysRecord {
+    use hx_agent::privd::backup::keys::{BoxReadBy, KeysRecord};
+    let mut k = KeysRecord::new(&[0xAA; 32], 1_800_000_000);
+    k.issue(&hex(&[0xBB; 32]), &hex(&[0x01; 16]), 1_800_000_000);
+    k.recovery_keys[0].box_read_by = BoxReadBy::Gateway;
+    k.recovery_keys[0].confirmed = true;
+    k
 }
 
 /// A valid manifest of a snapshot, as the worker's `RESTORE_PLAN` returns it.

@@ -22,6 +22,7 @@
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::Arc;
 
 use hx_crypto::sealed::{KEY_LEN, OwnerPublicKey, RecipientPublicKey, RecipientSecretKey};
 use rustix::fs::OFlags;
@@ -33,7 +34,7 @@ pub const CREDENTIAL_NAME: &str = "privd-recipient";
 /// Whether privd has a usable recipient key.
 pub enum Recipient {
     /// Loaded.
-    Ready(Box<RecipientSecretKey>),
+    Ready(Arc<RecipientSecretKey>),
     /// There is no credential (no credentials directory, or no such file).
     Missing,
     /// The credential is there and unusable (the rule that failed; never content).
@@ -61,7 +62,7 @@ impl Recipient {
             Ok(None) => Self::Missing,
             Err(why) => Self::Malformed(why),
             Ok(Some(raw)) => match RecipientSecretKey::from_bytes(&raw[..]) {
-                Ok(k) => Self::Ready(Box::new(k)),
+                Ok(k) => Self::Ready(Arc::new(k)),
                 Err(_) => Self::Malformed("it is not a valid X25519 secret key"),
             },
         }
@@ -79,6 +80,15 @@ impl Recipient {
     pub fn secret(&self) -> Option<&RecipientSecretKey> {
         match self {
             Self::Ready(k) => Some(k),
+            _ => None,
+        }
+    }
+
+    /// The secret key, shared: the completion hook of a `GenerateRecoveryKey` job seals with it
+    /// after the request has returned.
+    pub fn secret_arc(&self) -> Option<Arc<RecipientSecretKey>> {
+        match self {
+            Self::Ready(k) => Some(Arc::clone(k)),
             _ => None,
         }
     }

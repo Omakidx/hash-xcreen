@@ -1331,13 +1331,10 @@ async fn reserved_and_unavailable_commands_answer_unimplemented() {
     make_ready(&h).await;
     for c in [
         // The Phase 2 commands that stay reserved (ipc.md 6.14): BeginSecretUpload and
-        // SetBackupCredentials left the list in W5c-3 (privd_credentials.rs); the recovery-key
-        // commands follow in W5c-4.
+        // SetBackupCredentials left the list in W5c-3 (privd_credentials.rs), and the recovery-key
+        // commands in W5c-4 (privd_recovery_daemon.rs).
         Command::SetBackupSchedule(Default::default()),
         Command::RestoreConfirm(Default::default()),
-        Command::GenerateRecoveryKey(Default::default()),
-        Command::GetRecoveryKeyBox(Default::default()),
-        Command::ConfirmRecoveryKey(Default::default()),
         // GetRecipientKey is implemented since W5c-2 (privd_recipient.rs).
         // CheckUpdate, ApplyUpdate and RollbackUpdate are implemented (privd_update_*.rs).
     ] {

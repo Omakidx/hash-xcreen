@@ -896,6 +896,9 @@ async fn child_main(dir: PathBuf) {
                 folder: None,
                 progress: None,
                 require_recorded_snapshot: false,
+                recovery_gate: false,
+                key_hint: false,
+                on_finish: None,
             };
             handles.push(runner.start(req).await.expect("a job is admitted"));
         }
@@ -909,6 +912,9 @@ async fn child_main(dir: PathBuf) {
             folder: None,
             progress: None,
             require_recorded_snapshot: false,
+            recovery_gate: false,
+            key_hint: false,
+            on_finish: None,
         };
         busy = match runner.start(req).await {
             Err(StartError::RelayBusy) => "refused RelayBusy (BUSY), slots free 0".to_string(),

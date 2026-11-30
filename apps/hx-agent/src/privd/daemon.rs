@@ -33,6 +33,7 @@ use super::config::PrivdConfig;
 use super::error::CmdError;
 use super::identity::{self, Violation};
 use super::image::ImageDeps;
+use super::keybox::BoxStore;
 use super::limiter::{Limiter, Purpose};
 use super::log;
 use super::nonce::NonceStore;
@@ -166,6 +167,8 @@ pub struct Daemon<T: Transport + Clone + 'static> {
     pub(crate) recipient: Recipient,
     /// The outstanding upload nonces of sealed secrets (`BeginSecretUpload`, ipc.md 5.2, 6.14).
     pub(crate) nonces: NonceStore,
+    /// The recovery key boxes and the outcomes of key jobs, in memory (ipc.md 6.14, W5c-4).
+    pub(crate) keyboxes: Arc<BoxStore>,
     /// Test hook: make the directory sync after the credential's rename fail
     /// (`Daemon::set_dir_sync_fault`; always false in production).
     #[cfg(any(test, feature = "test-support"))]
@@ -270,6 +273,7 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
             pepper,
             recipient,
             nonces: NonceStore::new(Arc::new(SystemMono::new())),
+            keyboxes: Arc::new(BoxStore::new(Arc::new(SystemMono::new()))),
             #[cfg(any(test, feature = "test-support"))]
             dir_sync_fault: std::sync::atomic::AtomicBool::new(false),
             locks: Locks::new(),
@@ -749,6 +753,11 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
         &self.nonces
     }
 
+    /// The recovery key boxes (tests move their clock with `BoxStore::set_clock`).
+    pub fn box_store(&self) -> &BoxStore {
+        &self.keyboxes
+    }
+
     /// How many keys the rate limiter holds (tests: it must stay bounded).
     pub fn limiter_keys(&self) -> usize {
         lock(&self.limiter).key_count()
@@ -958,6 +967,9 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
                 backup::set_client_presence(&self.backup, ctx, r).await
             }
             Command::BeginSecretUpload(r) => credentials::begin_secret_upload(self, ctx, r),
+            Command::GenerateRecoveryKey(r) => recovery::generate_recovery_key(self, ctx, r).await,
+            Command::GetRecoveryKeyBox(r) => recovery::get_recovery_key_box(self, ctx, r).await,
+            Command::ConfirmRecoveryKey(r) => recovery::confirm_recovery_key(self, ctx, r).await,
             Command::SetBackupCredentials(r) => {
                 credentials::set_backup_credentials(self, ctx, r).await
             }
@@ -990,12 +1002,16 @@ impl<T: Transport + Clone + 'static> Daemon<T> {
     }
 }
 
-/// Whether privd opens this sealed slot: only a sealed `DRIVE_TOKEN` of `SetBackupCredentials`
-/// (ipc.md 5.2). Every other sealed slot is refused as `UNIMPLEMENTED` before any rate limit or
-/// nonce is touched.
+/// Whether privd opens this sealed slot: a sealed `DRIVE_TOKEN` of `SetBackupCredentials` and a
+/// sealed `RECOVERY_ACK` of `ConfirmRecoveryKey` (ipc.md 5.2). Every other sealed slot, a
+/// `RECOVERY_KEY` included (2C), is refused as `UNIMPLEMENTED` before any rate limit or nonce is
+/// touched.
 fn sealed_slot_is_served(cmd: &Command, slot: &pb::SecretSlot) -> bool {
-    matches!(cmd, Command::SetBackupCredentials(_))
-        && slot.kind == pb::SecretKind::DriveToken as i32
+    match cmd {
+        Command::SetBackupCredentials(_) => slot.kind == pb::SecretKind::DriveToken as i32,
+        Command::ConfirmRecoveryKey(_) => slot.kind == pb::SecretKind::RecoveryAck as i32,
+        _ => false,
+    }
 }
 
 /// The desktop as loaded from Incus.

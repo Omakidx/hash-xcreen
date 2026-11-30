@@ -116,6 +116,10 @@ pub fn rate_rule(cmd: &Command) -> Option<RateRule> {
         // once per upload; a token is replaced a few times at most.
         Command::BeginSecretUpload(_) => r(HOUR, 30, true),
         Command::SetBackupCredentials(_) => r(HOUR, 6, true),
+        // W5c-4, per role and desktop and also for Admin (ipc.md 6.14). `GetRecoveryKeyBox` is a
+        // read and has no rule.
+        Command::GenerateRecoveryKey(_) => r(HOUR, 3, true),
+        Command::ConfirmRecoveryKey(_) => r(HOUR, 12, true),
         _ => None,
     }
 }
@@ -160,6 +164,9 @@ pub fn desktop_of(cmd: &Command) -> Option<&str> {
         Command::DestroyDesktop(r) => &r.desktop_id,
         Command::BeginSecretUpload(r) => &r.desktop_id,
         Command::SetBackupCredentials(r) => &r.desktop_id,
+        Command::GenerateRecoveryKey(r) => &r.desktop_id,
+        Command::GetRecoveryKeyBox(r) => &r.desktop_id,
+        Command::ConfirmRecoveryKey(r) => &r.desktop_id,
         Command::BackupRun(r) => &r.desktop_id,
         Command::BackupCancel(r) => &r.desktop_id,
         Command::BackupStatus(r) => &r.desktop_id,
