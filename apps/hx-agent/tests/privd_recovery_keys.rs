@@ -43,6 +43,7 @@ struct K {
     recipient_pk: RecipientPublicKey,
     owner: OwnerSecretKey,
     owner_file: PathBuf,
+    after_plan: Option<Box<dyn Fn(usize) + Send + Sync>>,
 }
 
 impl K {
@@ -63,6 +64,7 @@ impl K {
             recipient_pk,
             owner,
             owner_file,
+            after_plan: None,
         }
     }
 
@@ -73,6 +75,7 @@ impl K {
             recipient: &self.recipient,
             credentials_dir: self.rig.cfg.credentials_dir.as_deref(),
             owner_key: &self.owner_file,
+            after_plan: self.after_plan.as_deref(),
         }
     }
 
@@ -932,6 +935,15 @@ async fn a_key_report_that_breaks_the_rules_fails_the_job_and_changes_nothing() 
             },
         ),
         (
+            "a listing opened by a key that is not the host key",
+            rpb::JobResult {
+                added_key_ids: vec![id32(0x81)],
+                opening_key_id: id32(0x99),
+                existing_key_ids: vec![id32(0x30)],
+                ..Default::default()
+            },
+        ),
+        (
             "the host key among the others found",
             rpb::JobResult {
                 added_key_ids: vec![id32(0x81)],
@@ -1001,35 +1013,185 @@ async fn a_key_report_that_breaks_the_rules_fails_the_job_and_changes_nothing() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_complete_listing_reconciles_what_the_record_keeps_and_a_cut_one_does_not() {
+async fn a_complete_listing_never_changes_a_key_the_user_holds() {
+    // A compromised worker (or a lagging listing) leaves keys out: a delivered key, a confirmed
+    // key and a key whose box is held all stay live, with one audit line each.
+    let k = K::new().await;
+    with_keys(&k, 3, 2); // keys 0 and 1 delivered, key 2 unread
+    k.put_record(|r| r.recovery_keys[1].confirmed = true);
+    k.boxes.put_ready(
+        "main",
+        &hexs(&[0x42; 16]),
+        hx_agent::privd::keybox::ReadyBox {
+            rustic_key_id: [0x32; 32],
+            recipient_key_id: 1,
+            sealed: vec![0; 78],
+        },
+    );
+    k.rig
+        .worker(keys_worker(Seen::default(), REC2, vec![[0x77; 32]], false));
+    k.generate(Role::Admin, req()).await.unwrap();
+    k.done().await;
+    let r = k.record().unwrap();
+    assert!(r.recovery_keys.iter().take(3).all(|x| !x.removed), "{r:?}");
+    let audit = k.rig.audit();
+    for id in [[0x30; 32], [0x31; 32], [0x32; 32]] {
+        assert!(
+            audit.contains(&format!(
+                "recovery key {} is missing from the repository's listing",
+                hexs(&id)
+            )),
+            "{audit}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_cap_leaves_on_the_list_is_reconciled_when_the_listing_is_complete() {
+    // Five orphans and an undelivered key: the job's list takes four, a complete listing that has
+    // none of them settles the rest (and only those).
+    let k = K::new().await;
+    with_keys(&k, 2, 1); // key 0 delivered, key 1 undelivered (no box)
+    k.put_record(|r| r.orphan_key_ids = (0..5u8).map(|i| hexs(&[0x60 + i; 32])).collect());
+    let seen = Seen::default();
+    k.rig
+        .worker(keys_worker(seen.clone(), REC2, vec![[0x30; 32]], false));
+    k.generate(Role::Admin, req()).await.unwrap();
+    k.done().await;
+    assert_eq!(removal_ids(&seen).len(), 4, "the cap");
+    let r = k.record().unwrap();
+    assert!(r.orphan_key_ids.is_empty(), "{r:?}");
+    assert!(r.recovery_keys[1].removed, "the undelivered key is gone");
+    assert!(!r.recovery_keys[0].removed, "the delivered key stays");
+    let audit = k.rig.audit();
+    assert!(audit.contains("marked removed or forgotten"), "{audit}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_key_listed_again_is_unknown_and_an_admin_can_remove_it() {
     let k = K::new().await;
     with_keys(&k, 2, 2);
-    k.put_record(|r| r.orphan_key_ids = vec![hexs(&[0x60; 32])]);
-    // The repository has the host key, the first key and the new one; the second key and the
-    // orphan are gone.
+    k.put_record(|r| {
+        r.recovery_keys[0].confirmed = true;
+        r.recovery_keys[1].removed = true;
+    });
+    k.rig.worker(keys_worker(
+        Seen::default(),
+        REC2,
+        vec![[0x30; 32], [0x31; 32]],
+        false,
+    ));
+    k.generate(Role::Gateway, req()).await.unwrap();
+    k.done().await;
+    let r = k.record().unwrap();
+    assert!(r.recovery_keys[1].removed, "the history keeps it removed");
+    assert_eq!(r.unknown_key_ids, vec![hexs(&[0x31; 32])]);
+    assert!(k.rig.audit().contains("is listed again"));
+    // The Admin removes it: the id was never a live key.
+    let seen = Seen::default();
+    k.rig
+        .worker(keys_worker(seen.clone(), [0x23; 32], vec![], false));
+    let mut rm = req();
+    rm.remove_key_ids = vec![Bytes::copy_from_slice(&[0x31; 32])];
+    k.generate(Role::Admin, rm).await.unwrap();
+    k.done().await;
+    assert_eq!(removal_ids(&seen), vec![[0x31; 32].to_vec()]);
+    assert!(k.record().unwrap().unknown_key_ids.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_unknown_id_absent_from_a_complete_listing_is_forgotten_and_a_cut_one_changes_nothing()
+ {
+    let k = K::new().await;
+    with_keys(&k, 1, 1);
+    k.put_record(|r| r.unknown_key_ids = vec![hexs(&[0x70; 32])]);
     k.rig
         .worker(keys_worker(Seen::default(), REC2, vec![[0x30; 32]], false));
     k.generate(Role::Admin, req()).await.unwrap();
     k.done().await;
-    let r = k.record().unwrap();
-    assert!(!r.recovery_keys[0].removed && r.recovery_keys[1].removed);
-    assert!(r.orphan_key_ids.is_empty());
-    let audit = k.rig.audit();
-    assert!(
-        audit.contains(&format!(
-            "recovery key {} is no longer in the repository",
-            hexs(&[0x31; 32])
-        )),
-        "{audit}"
-    );
+    assert!(k.record().unwrap().unknown_key_ids.is_empty());
     // A cut listing reconciles nothing.
     let k = K::new().await;
     with_keys(&k, 2, 2);
+    k.put_record(|r| r.unknown_key_ids = vec![hexs(&[0x70; 32])]);
     k.rig
         .worker(keys_worker(Seen::default(), REC2, vec![[0x30; 32]], true));
     k.generate(Role::Admin, req()).await.unwrap();
     k.done().await;
-    assert!(!k.record().unwrap().recovery_keys[1].removed);
+    let r = k.record().unwrap();
+    assert_eq!(r.unknown_key_ids, vec![hexs(&[0x70; 32])]);
+    assert!(!r.recovery_keys[1].removed);
+}
+
+// ----- the generate loop and the adoption report ---------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_that_changes_while_planning_is_planned_again_and_three_changes_are_unavailable() {
+    // One change: the second plan wins.
+    let mut k = K::new().await;
+    with_keys(&k, 1, 1);
+    let runner = k.rig.runner.clone();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c2 = calls.clone();
+    k.after_plan = Some(Box::new(move |attempt| {
+        c2.fetch_add(1, Ordering::SeqCst);
+        if attempt == 1 {
+            runner
+                .keys()
+                .update("main", |r| {
+                    r.as_mut().unwrap().orphan_key_ids.push(hexs(&[0x66; 32]))
+                })
+                .unwrap();
+        }
+    }));
+    let seen = Seen::default();
+    k.rig.worker(keys_worker(seen.clone(), REC2, vec![], false));
+    k.generate(Role::Admin, req()).await.unwrap();
+    k.done().await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "planned twice");
+    assert_eq!(
+        removal_ids(&seen),
+        vec![[0x66; 32].to_vec()],
+        "from the new record"
+    );
+    // A change at every attempt: after the third the answer is UNAVAILABLE and nothing started.
+    let mut k = K::new().await;
+    with_keys(&k, 1, 1);
+    let runner = k.rig.runner.clone();
+    let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    k.after_plan = Some(Box::new(move |_| {
+        let i = n.fetch_add(1, Ordering::SeqCst) as u8;
+        runner
+            .keys()
+            .update("main", |r| {
+                r.as_mut()
+                    .unwrap()
+                    .unknown_key_ids
+                    .push(hexs(&[0x90 + i; 32]))
+            })
+            .unwrap();
+    }));
+    let e = k.generate(Role::Admin, req()).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::Unavailable);
+    assert!(e.retryable);
+    assert_eq!(k.rig.host.count("create_helper"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_adoption_whose_new_key_is_also_listed_as_existing_is_refused() {
+    let k = K::new().await;
+    let mut r = req();
+    r.adopt_existing = Some(true);
+    k.rig.worker(report_worker(rpb::JobResult {
+        added_key_ids: vec![id32(0x81)],
+        opening_key_id: Bytes::copy_from_slice(&HOST),
+        existing_key_ids: vec![id32(0x81)],
+        ..Default::default()
+    }));
+    k.generate(Role::Admin, r).await.unwrap();
+    k.done().await;
+    assert!(k.record().is_none(), "nothing was written");
+    assert!(k.rig.audit().contains("breaks the rules of an adoption"));
 }
 
 // ----- a missing repository: the Admin's way out and the first report ---------------------------
@@ -1047,13 +1209,24 @@ async fn an_admins_key_job_clears_a_missing_repository_and_gateways_stays_refuse
         code_of(run_backup(&k, Role::Admin).await),
         (ErrorCode::FailedPrecondition, ErrorDetail::NoRepository)
     );
-    // The Admin's call runs as an add-only KEYS job; a worker that opens the repository clears it.
+    // The job is truly add-only: an Admin's removal is refused while the flag is set, and the
+    // orphans are not drained.
+    k.put_record(|r| r.orphan_key_ids = vec![hexs(&[0x60; 32])]);
+    let mut with_removal = req();
+    with_removal.remove_key_ids = vec![Bytes::copy_from_slice(&[0x30; 32])];
+    assert_eq!(
+        code_of(k.generate(Role::Admin, with_removal).await),
+        (ErrorCode::FailedPrecondition, ErrorDetail::Unspecified)
+    );
+    // The Admin's call runs as an add-only KEYS job; a job that succeeds clears the flag.
     let seen = Seen::default();
     k.rig.worker(keys_worker(seen.clone(), REC2, vec![], false));
     let g = k.generate(Role::Admin, req()).await.unwrap();
     assert_eq!(g.kind, pb::BackupJobKind::Keys as i32);
     k.done().await;
     assert!(!k.record().unwrap().repository_missing);
+    assert!(removal_ids(&seen).is_empty(), "no automatic removals");
+    assert_eq!(k.record().unwrap().orphan_key_ids, vec![hexs(&[0x60; 32])]);
     assert!(k.rig.audit().contains("repository_missing is cleared"));
     k.rig.worker(|w| w.finish_err(W::Engine));
     assert!(run_backup(&k, Role::Gateway).await.is_ok());
@@ -1061,20 +1234,16 @@ async fn an_admins_key_job_clears_a_missing_repository_and_gateways_stays_refuse
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_inits_no_repository_is_not_a_report_and_a_latched_suspect_does_not_linger() {
+async fn a_latched_suspect_does_not_linger_after_the_flag_is_cleared() {
+    // (The runner never counts an INIT's own NO_REPOSITORY, but there is no record while an INIT
+    // runs, so that rule cannot be observed through a record; it is not tested here.)
     let k = K::new().await;
     k.rig.worker(|w| w.finish_err(W::NoRepository));
-    k.generate(Role::Admin, req()).await.unwrap();
-    k.done().await;
-    assert!(k.record().is_none());
-    // One report of a later job is the first, not the second.
     with_keys(&k, 1, 1);
+    // One report of a job is the first, not the second.
     let h = start_backup(&k).await;
     k.rig.outcome(&h).await;
-    assert!(
-        !k.record().unwrap().repository_missing,
-        "the INIT did not count"
-    );
+    assert!(!k.record().unwrap().repository_missing);
     // The second report latches the flag and forgets the suspect.
     let h = start_backup(&k).await;
     k.rig.outcome(&h).await;
@@ -1206,12 +1375,15 @@ async fn an_admin_may_remove_only_known_live_or_unknown_ids_never_the_host_key()
             ErrorCode::InvalidArgument
         );
     }
-    // A removed key is no longer live and cannot be named again.
+    // A key recorded as removed may be named again: the worker's removal is idempotent and a
+    // listing can show the key again (decision 64).
     k.put_record(|r| r.recovery_keys[1].removed = true);
-    assert_eq!(
-        code_of(k.generate(Role::Admin, invalid(vec![[0x31; 32]])).await).0,
-        ErrorCode::InvalidArgument
-    );
+    k.rig
+        .worker(keys_worker(Seen::default(), REC2, vec![], false));
+    k.generate(Role::Admin, invalid(vec![[0x31; 32]]))
+        .await
+        .unwrap();
+    k.done().await;
     // No record yet: nothing to remove; and an adoption does not combine with removal.
     let k2 = K::new().await;
     assert_eq!(

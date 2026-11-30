@@ -2160,7 +2160,7 @@ fn note_no_repository<H: BackupHost, E: BackupEnv>(i: &Inner<H, E>, desktop: &st
         }
     }) {
         Ok(()) => i.env.audit(&format!(
-            "backup job {job_hex}: the repository is missing (repository not found or config absent); job commands answer NO_REPOSITORY until an Administrator runs hx-agent backup recovery-key --new-repository"
+            "backup job {job_hex}: the repository is missing (repository not found or config absent); job commands answer NO_REPOSITORY until an Administrator runs hx-agent backup recovery-key (use --new-repository only if the repository is really gone)"
         )),
         Err(e) => i.env.audit(&format!(
             "backup job {job_hex}: cannot record that the repository is missing: {e}"

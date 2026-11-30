@@ -73,6 +73,17 @@ pub struct KeysRecord {
     pub repository_missing: bool,
 }
 
+/// What a reconciliation changed (decision 64).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reconciled {
+    /// Orphans and unknown ids forgotten, undelivered keys marked removed.
+    pub gone: Vec<String>,
+    /// Delivered, held or confirmed keys the listing leaves out: not changed, audited only.
+    pub missing: Vec<String>,
+    /// Keys recorded as removed that the listing shows again: now unknown ids.
+    pub back: Vec<String>,
+}
+
 /// The most ids `unknown_key_ids` holds in all (decision 62).
 pub const MAX_UNKNOWN: usize = 64;
 
@@ -225,23 +236,53 @@ impl KeysRecord {
         self.unknown_key_ids.retain(|k| k != id);
     }
 
-    /// Marks removed every live recovery key and forgets every orphan that is not in `present`
-    /// (a complete listing, decision 64); returns the ids it changed.
-    pub fn reconcile(&mut self, present: &HashSet<String>) -> Vec<String> {
-        let mut gone: Vec<String> = Vec::new();
+    /// Reconciles the record with a complete listing `present` (decision 64). Only what the user
+    /// cannot hold changes: orphans and unknown ids that are absent are forgotten, undelivered live
+    /// keys (unread, box not held) that are absent are marked removed. A delivered, held or
+    /// confirmed key that is absent only appears in [`Reconciled::missing`]. A key recorded as
+    /// removed that is listed again comes back as an unknown id ([`Reconciled::back`]).
+    pub fn reconcile(
+        &mut self,
+        present: &HashSet<String>,
+        box_is_held: &dyn Fn(&str) -> bool,
+    ) -> Reconciled {
+        let mut out = Reconciled::default();
         for k in &mut self.recovery_keys {
-            if !k.removed && !present.contains(&k.rustic_key_id) {
+            if k.removed || present.contains(&k.rustic_key_id) {
+                continue;
+            }
+            if k.box_read_by == BoxReadBy::None && !k.confirmed && !box_is_held(&k.job_id) {
                 k.removed = true;
-                gone.push(k.rustic_key_id.clone());
+                out.gone.push(k.rustic_key_id.clone());
+            } else {
+                out.missing.push(k.rustic_key_id.clone());
             }
         }
         for id in &self.orphan_key_ids {
             if !present.contains(id) {
-                gone.push(id.clone());
+                out.gone.push(id.clone());
             }
         }
         self.orphan_key_ids.retain(|id| present.contains(id));
-        gone
+        for id in &self.unknown_key_ids {
+            if !present.contains(id) {
+                out.gone.push(id.clone());
+            }
+        }
+        self.unknown_key_ids.retain(|id| present.contains(id));
+        let again: Vec<String> = self
+            .recovery_keys
+            .iter()
+            .filter(|k| k.removed && present.contains(&k.rustic_key_id))
+            .map(|k| k.rustic_key_id.clone())
+            .collect();
+        for id in again {
+            if !self.unknown_key_ids.contains(&id) && self.unknown_key_ids.len() < MAX_UNKNOWN {
+                self.unknown_key_ids.push(id.clone());
+                out.back.push(id);
+            }
+        }
+        out
     }
 
     /// Turns the orphan `id` (a key a job added) into a recovery key entry, after its box was
@@ -278,6 +319,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// The alert of decision 57 is audited at most this often per desktop.
 pub const UNCONFIRMED_ALERT_EVERY_S: u64 = 24 * 3600;
 
+/// Test hook: make the directory sync after the rename fail (the `test-support` feature only).
+#[cfg(any(test, feature = "test-support"))]
+pub static SYNC_FAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Writes `bytes` to `path` atomically like `state::write_atomic`, except that a failure to sync the
 /// directory **after** the rename is a warning: the new record is the record (decision 65 d).
 fn write_keys(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -296,7 +341,16 @@ fn write_keys(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, path)?;
-    if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+    #[cfg(any(test, feature = "test-support"))]
+    let injected = SYNC_FAULT.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(any(test, feature = "test-support")))]
+    let injected = false;
+    let synced = if injected {
+        Err(std::io::Error::other("injected directory sync failure"))
+    } else {
+        std::fs::File::open(dir).and_then(|d| d.sync_all())
+    };
+    if let Err(e) = synced {
         crate::privd::log::warn(&format!(
             "keys.json: the directory sync after the rename failed: {:?}",
             e.kind()
@@ -591,16 +645,42 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_listing_reconciles_what_the_record_keeps() {
+    fn a_complete_listing_changes_only_what_the_user_cannot_hold() {
+        let mut r = KeysRecord::new(&[1; 32], 1);
+        for (n, job) in [(2u8, 1u8), (3, 2), (4, 3), (5, 4)] {
+            r.issue(&id(n), &hex(&[job; 16]), 1);
+        }
+        r.recovery_keys[1].box_read_by = BoxReadBy::Gateway; // key 3: delivered
+        r.recovery_keys[2].confirmed = true; // key 4: confirmed
+        r.orphan_key_ids = vec![id(6), id(7)];
+        r.unknown_key_ids = vec![id(8), id(9)];
+        // Keys 2 (undelivered, no box held), 3 (delivered), 4 (confirmed) and 5 (held box) are all
+        // missing; orphan 6 and unknown 8 are missing.
+        let present: HashSet<String> = [id(1), id(7), id(9)].into_iter().collect();
+        let held = |j: &str| j == hex(&[4; 16]);
+        let out = r.reconcile(&present, &held);
+        assert_eq!(out.gone, vec![id(2), id(6), id(8)]);
+        assert_eq!(out.missing, vec![id(3), id(4), id(5)]);
+        assert!(r.recovery_keys[0].removed, "the undelivered one");
+        assert!(!r.recovery_keys[1].removed, "delivered stays");
+        assert!(!r.recovery_keys[2].removed, "confirmed stays");
+        assert!(!r.recovery_keys[3].removed, "held stays");
+        assert_eq!(r.orphan_key_ids, vec![id(7)]);
+        assert_eq!(r.unknown_key_ids, vec![id(9)]);
+    }
+
+    #[test]
+    fn a_removed_key_that_is_listed_again_comes_back_as_unknown() {
         let mut r = KeysRecord::new(&[1; 32], 1);
         r.issue(&id(2), &hex(&[1; 16]), 1);
-        r.issue(&id(3), &hex(&[2; 16]), 1);
-        r.orphan_key_ids = vec![id(4), id(5)];
-        let present: HashSet<String> = [id(1), id(3), id(5)].into_iter().collect();
-        let gone = r.reconcile(&present);
-        assert_eq!(gone, vec![id(2), id(4)]);
-        assert!(r.recovery_keys[0].removed && !r.recovery_keys[1].removed);
-        assert_eq!(r.orphan_key_ids, vec![id(5)]);
+        r.recovery_keys[0].removed = true;
+        let present: HashSet<String> = [id(1), id(2)].into_iter().collect();
+        let out = r.reconcile(&present, &|_| false);
+        assert_eq!(out.back, vec![id(2)]);
+        assert_eq!(r.unknown_key_ids, vec![id(2)]);
+        assert!(r.recovery_keys[0].removed, "the history keeps it removed");
+        // Once recorded as unknown it is not added again.
+        assert!(r.reconcile(&present, &|_| false).back.is_empty());
     }
 
     #[test]
@@ -624,13 +704,14 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_directory_sync_after_the_rename_is_not_an_error() {
-        // The write itself is exercised by the round trip above; here the rename must have
-        // happened before any sync, so a record written once is the record.
+    fn a_failed_directory_sync_after_the_rename_is_a_warning_not_an_error() {
+        // Each nextest test runs in its own process, so the switch is harmless to the others.
+        SYNC_FAULT.store(true, std::sync::atomic::Ordering::SeqCst);
         let (_t, s) = dirs();
         s.update("main", |r| *r = Some(KeysRecord::new(&[1; 32], 1)))
-            .unwrap();
-        assert!(s.path("main").unwrap().exists());
+            .expect("the rename succeeded, so the write did");
+        SYNC_FAULT.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(s.load("main").unwrap().unwrap().host_key(), Some([1; 32]));
         assert!(!s.path("main").unwrap().with_extension("json.tmp").exists());
     }
 

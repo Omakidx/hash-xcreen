@@ -133,7 +133,7 @@ pub fn start_error<H: BackupHost, E: BackupEnv>(
         ),
         StartError::NoRepository => CmdError::precondition(
             ErrorDetail::NoRepository,
-            "the repository is missing; an Administrator must run hx-agent backup recovery-key --new-repository",
+            "the repository is marked missing; an Administrator runs hx-agent backup recovery-key first (use --new-repository only if the repository is really gone)",
         ),
         StartError::ResumePending => CmdError::precondition(
             ErrorDetail::RestorePending,

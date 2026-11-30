@@ -47,6 +47,8 @@ mod verifier;
 pub mod wire;
 
 pub use args::{Cmd, Parsed};
+#[cfg(any(test, feature = "test-support"))]
+pub use commands::{RENAME_FAULT, ROLLBACK_FAULT};
 pub use error::{CliError, exit};
 pub use tty::{Prompter, TtyPrompter};
 

@@ -753,11 +753,104 @@ async fn a_repository_that_exists_after_the_move_is_told_how_to_put_the_records_
     )
     .await;
     assert_eq!(r.code, 4, "{r:?}");
+    assert!(r.stderr.contains("put them back"), "{}", r.stderr);
+    assert!(r.stderr.contains("keys.json"), "{}", r.stderr);
+    assert!(records_dir(&s).join("keys.json.old").exists());
+}
+
+#[tokio::test]
+async fn a_failed_key_job_still_reports_which_removals_happened_and_the_way_back() {
+    // The job removed the ids and then the box could not be had: the CLI says so.
+    let s = stand(Knobs {
+        repository_exists: true,
+        ..Default::default()
+    })
+    .await;
+    seed_keys(&s, |r| {
+        r.issue(&hex(&[0xA1; 32]), &hex(&[1; 16]), 1);
+        r.issue(&hex(&[0xB2; 32]), &hex(&[2; 16]), 2);
+        r.recovery_keys[0].confirmed = true;
+        r.repository_missing = true;
+    });
+    let (r, _) = cli_tty(
+        &s.cfg,
+        &["backup", "recovery-key", "--remove", "b2b2b2b2"],
+        &[""],
+    )
+    .await;
+    assert_eq!(r.code, 4, "{r:?}");
     assert!(
-        r.stderr.contains("put the old records back"),
+        r.stderr.contains("requested removals that happened"),
         "{}",
         r.stderr
     );
-    assert!(r.stderr.contains("keys.json"), "{}", r.stderr);
-    assert!(records_dir(&s).join("keys.json.old").exists());
+    assert!(r.stderr.contains(&hex(&[0xB2; 32])), "{}", r.stderr);
+    // Any failure after a move-aside says how to put the files back, not only REPOSITORY_EXISTS.
+    let s = stand(Knobs {
+        wrong_sealer: true,
+        ..Default::default()
+    })
+    .await;
+    seed_all_records(&s);
+    let (r, _) = cli_tty(
+        &s.cfg,
+        &["backup", "recovery-key", "--new-repository"],
+        &["yes", ""],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{r:?}");
+    assert!(r.stderr.contains("put them back"), "{}", r.stderr);
+}
+
+#[tokio::test]
+async fn a_move_aside_that_fails_is_rolled_back_and_a_failed_rollback_is_reported() {
+    // Each nextest test is its own process, so the switches do not reach other tests.
+    // Rolled back: the third record cannot be moved, the first two are put back.
+    let s = stand(Knobs::default()).await;
+    seed_all_records(&s);
+    *hx_agent::cli::RENAME_FAULT.lock().unwrap() = Some("history.json");
+    let (r, _) = cli_tty(
+        &s.cfg,
+        &["backup", "recovery-key", "--new-repository"],
+        &["yes"],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{r:?}");
+    assert!(r.stderr.contains("nothing was changed"), "{}", r.stderr);
+    for n in ["keys.json", "completed.json", "history.json", "resume.json"] {
+        assert!(records_dir(&s).join(n).exists(), "{n} is back");
+        assert!(!records_dir(&s).join(format!("{n}.old")).exists());
+    }
+    assert!(s.p.commands().len() <= 1, "no key was generated");
+    // The rollback fails too: the command says what is stuck and never claims nothing changed.
+    hx_agent::cli::ROLLBACK_FAULT.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (r, _) = cli_tty(
+        &s.cfg,
+        &["backup", "recovery-key", "--new-repository"],
+        &["yes"],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{r:?}");
+    assert!(r.stderr.contains("could not be moved back"), "{}", r.stderr);
+    assert!(!r.stderr.contains("nothing was changed"), "{}", r.stderr);
+    assert!(r.stderr.contains("completed.json.old"), "{}", r.stderr);
+}
+
+#[tokio::test]
+async fn adopt_existing_tells_the_operator_that_unknown_keys_count_against_the_limit() {
+    let s = stand(Knobs::default()).await;
+    // The stand does not write a record; seed one with unknown keys as a real adoption would.
+    seed_keys(&s, |r| r.unknown_key_ids.push(hex(&[0xC3; 32])));
+    let (r, _) = cli_tty(
+        &s.cfg,
+        &["backup", "recovery-key", "--adopt-existing"],
+        &[""],
+    )
+    .await;
+    assert_eq!(r.code, 0, "{r:?}");
+    assert!(
+        r.stdout.contains("count against the app's limit"),
+        "{}",
+        r.stdout
+    );
 }

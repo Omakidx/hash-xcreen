@@ -101,8 +101,9 @@ const BLOCKS: &[(&str, &str)] = &[
                                   --remove: key ids (8 to 64 hex digits, comma-separated, up to
                                   4) to remove; the keys are listed first. --adopt-existing: the
                                   repository exists in Drive and the record is lost.
-                                  --new-repository: the repository is gone; set the old records
-                                  aside and start a new one.
+                                  --new-repository: only if the repository is really gone (run
+                                  this command without it first); set the old records aside and
+                                  start a new one.
 ",
     ),
     (

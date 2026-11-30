@@ -18,6 +18,8 @@ mod pairing;
 mod pin;
 mod port_rule;
 mod recovery;
+#[cfg(any(test, feature = "test-support"))]
+pub use recovery::{RENAME_FAULT, ROLLBACK_FAULT};
 mod setup;
 mod snapshots;
 mod status;

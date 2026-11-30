@@ -29,7 +29,7 @@ use zeroize::Zeroizing;
 use crate::privd::audit::role_name;
 use crate::privd::backup::creds::backup_key_present;
 use crate::privd::backup::host::BackupHost;
-use crate::privd::backup::keys::{BoxReadBy, KeysRecord};
+use crate::privd::backup::keys::{BoxReadBy, KeysRecord, Reconciled};
 use crate::privd::backup::runner::{
     Finish, FinishHook, JobRequest, JobRunner, RepoPassword, StartError,
 };
@@ -62,6 +62,10 @@ pub struct KeyEnv<'a, H: BackupHost, E: BackupEnv> {
     pub credentials_dir: Option<&'a Path>,
     /// `/var/lib/hx/owner-key`.
     pub owner_key: &'a Path,
+    /// Test hook: called with the attempt number after a plan is made and before the job is
+    /// started (the `test-support` feature only).
+    #[cfg(any(test, feature = "test-support"))]
+    pub after_plan: Option<&'a (dyn Fn(usize) + Send + Sync)>,
 }
 
 fn record_err(desktop: &str, e: RecordError) -> CmdError {
@@ -110,6 +114,8 @@ pub async fn generate_recovery_key<T: Transport + Clone + 'static>(
             recipient: &d.recipient,
             credentials_dir: d.cfg.credentials_dir.as_deref(),
             owner_key: &d.store.path("owner-key"),
+            #[cfg(any(test, feature = "test-support"))]
+            after_plan: None,
         },
         ctx,
         r,
@@ -187,7 +193,7 @@ pub async fn generate<H: BackupHost, E: BackupEnv>(
         if rec.as_ref().is_some_and(|k| k.repository_missing) && ctx.role != Role::Admin {
             return Err(CmdError::precondition(
                 ErrorDetail::NoRepository,
-                "the repository is missing; an Administrator must run hx-agent backup recovery-key",
+                "the repository is marked missing; an Administrator runs hx-agent backup recovery-key (use --new-repository only if the repository is really gone)",
             ));
         }
         if adopt && rec.is_some() {
@@ -233,6 +239,10 @@ pub async fn generate<H: BackupHost, E: BackupEnv>(
                 list_existing: true,
             }
         };
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(hook) = k.after_plan {
+            hook(attempt);
+        }
         let started = runner
             .start(JobRequest {
                 desktop_id: desktop.clone(),
@@ -330,6 +340,16 @@ fn plan_removals(
     r: &pb::GenerateRecoveryKeyRequest,
     custom_recipient: bool,
 ) -> Result<Vec<String>, CmdError> {
+    // The job that clears a missing repository is add-only (decision 63).
+    if rec.repository_missing {
+        if !r.remove_key_ids.is_empty() {
+            return Err(CmdError::precondition(
+                ErrorDetail::Unspecified,
+                "the repository is marked missing: this call only adds a key to find it again; remove keys after it succeeds",
+            ));
+        }
+        return Ok(Vec::new());
+    }
     let delivery = rec.delivery(&|j| boxes.holds(j));
     let (counted, drain) = rec.gateway_counts(&delivery);
     if role == Role::Gateway && (counted >= 2 || drain > MAX_REMOVALS) {
@@ -341,7 +361,9 @@ fn plan_removals(
     let mut list: Vec<String> = Vec::new();
     for raw in &r.remove_key_ids {
         let id = hex(raw);
-        let live = rec.live().any(|k| k.rustic_key_id == id);
+        // A key recorded as removed may be named too: the worker's removal is idempotent and a
+        // listing can show it again (decision 64).
+        let live = rec.recovery_keys.iter().any(|k| k.rustic_key_id == id);
         let unknown = rec.unknown_key_ids.contains(&id);
         if id == rec.host_key_id || !(live || unknown) {
             return Err(CmdError::invalid(
@@ -492,7 +514,7 @@ fn finish<H: BackupHost, E: BackupEnv>(
         if *new == hex(&opening)
             || r.existing_key_ids
                 .iter()
-                .any(|e| e.as_ref() == &opening[..])
+                .any(|e| e.as_ref() == &opening[..] || hex(e) == *new)
             || !removed.is_empty()
         {
             return fail("the worker's key report breaks the rules of an adoption");
@@ -520,7 +542,9 @@ fn finish<H: BackupHost, E: BackupEnv>(
             .any(|a| *a == rec0.host_key_id || rec0.knows(a))
         || removed.iter().any(|x| !removal.contains(x))
         || existing.contains(&rec0.host_key_id)
-    {
+        || worker.is_some_and(|w| {
+            !w.opening_key_id.is_empty() && hex(&w.opening_key_id) != rec0.host_key_id
+        }) {
         Some("the worker's key report breaks the rules of a KEYS job")
     } else {
         None
@@ -546,6 +570,10 @@ fn finish<H: BackupHost, E: BackupEnv>(
             let mut set: std::collections::HashSet<String> = existing.iter().cloned().collect();
             set.insert(hex(&w.opening_key_id));
             set.extend(added.iter().cloned());
+            // The listing was taken before the job's removals.
+            for x in &removed {
+                set.remove(x);
+            }
             set
         })
         .unwrap_or_default();
@@ -559,9 +587,9 @@ fn finish<H: BackupHost, E: BackupEnv>(
             rec.mark_removed(x);
         }
         let gone = if complete_listing {
-            rec.reconcile(&present)
+            rec.reconcile(&present, &|j| boxes.holds(j))
         } else {
-            Vec::new()
+            Reconciled::default()
         };
         // A KEYS job that opened the repository proves that it is there (decision 63).
         let found_again = ok && std::mem::take(&mut rec.repository_missing);
@@ -579,9 +607,19 @@ fn finish<H: BackupHost, E: BackupEnv>(
                     "backup job {job_hex}: {left_out} other key ids found in the repository were not recorded"
                 ));
             }
-            for g in &gone {
+            for g in &gone.gone {
                 env.audit(&format!(
-                    "recovery key {g} is no longer in the repository; it was marked removed"
+                    "recovery key {g} is no longer in the repository; it was marked removed or forgotten"
+                ));
+            }
+            for g in &gone.missing {
+                env.audit(&format!(
+                    "recovery key {g} is missing from the repository's listing; it stays recorded as it was"
+                ));
+            }
+            for g in &gone.back {
+                env.audit(&format!(
+                    "recovery key {g} was recorded as removed and is listed again; it is now an unknown key"
                 ));
             }
             if found_again {
@@ -712,6 +750,8 @@ pub async fn get_recovery_key_box<T: Transport + Clone + 'static>(
             recipient: &d.recipient,
             credentials_dir: d.cfg.credentials_dir.as_deref(),
             owner_key: &d.store.path("owner-key"),
+            #[cfg(any(test, feature = "test-support"))]
+            after_plan: None,
         },
         ctx,
         r,
