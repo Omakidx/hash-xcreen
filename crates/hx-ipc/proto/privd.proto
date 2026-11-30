@@ -490,13 +490,13 @@ message BeginSecretUploadRequest {
 message SetBackupScheduleRequest {}
 message RestoreConfirmRequest {}
 
-// W5c-3 (docs/ipc.md 6.14), reserved until then. Secret slot 0 is DRIVE_TOKEN, sealed (any role)
+// W5c-3 (docs/ipc.md 6.14). Secret slot 0 is DRIVE_TOKEN, sealed (any role)
 // or plain (Admin only).
 message SetBackupCredentialsRequest {
   string desktop_id = 1;
 }
 
-// W5c-4 (docs/ipc.md 6.14), reserved until then.
+// W5c-4 (docs/ipc.md 6.14).
 message GenerateRecoveryKeyRequest {
   string desktop_id = 1;
   // Admin only (decision 42): 32-byte X25519 public key to seal the recovery key to instead of
@@ -509,7 +509,7 @@ message GenerateRecoveryKeyRequest {
   optional bool adopt_existing = 4;
 }
 
-// W5c-4 (docs/ipc.md 6.14), reserved until then. Secret slot 0 is a sealed RECOVERY_ACK whose
+// W5c-4 (docs/ipc.md 6.14). Secret slot 0 is a sealed RECOVERY_ACK whose
 // plaintext is rustic_key_id. Both roles.
 message ConfirmRecoveryKeyRequest {
   string desktop_id = 1;
@@ -519,7 +519,7 @@ message ConfirmRecoveryKeyRequest {
   bytes rustic_key_id = 3;
 }
 
-// W5c-4 (docs/ipc.md 6.14), reserved until then. Class R: the answer is ciphertext.
+// W5c-4 (docs/ipc.md 6.14). Class R: the answer is ciphertext.
 message GetRecoveryKeyBoxRequest {
   string desktop_id = 1;
   // The 16 bytes GenerateRecoveryKey returned.
@@ -1219,6 +1219,9 @@ message BackupStatusResult {
   bool watch_ended_by_time = 11;
   uint64 last_verified_unix = 12;
   uint32 last_verified_read_data_percent = 13;
+  // W5c-4 (docs/ipc.md 6.14, decision 57): the desktop has a keys.json and no live recovery key
+  // that is confirmed, so the app keeps prompting for the re-typing.
+  bool recovery_unconfirmed = 14;
 }
 
 message ListBackupsResult {

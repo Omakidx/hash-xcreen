@@ -105,6 +105,8 @@ pub const MAX_EXCLUDE_LEN: usize = 1_024;
 pub const MAX_REMOVE_KEY_IDS: usize = 4;
 /// Entries in `JobResult.key_ids`.
 pub const MAX_KEY_IDS: usize = 4;
+/// Entries in `JobResult.existing_key_ids` (W5c-4).
+pub const MAX_EXISTING_KEY_IDS: usize = 16;
 /// Secret slots on one job.
 pub const MAX_SECRET_SLOTS: usize = 2;
 /// Shortest secret.

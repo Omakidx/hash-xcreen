@@ -203,6 +203,7 @@ pub fn job(kind: JobKind) -> pb::Job {
         JobKind::Keys => Spec::Keys(pb::KeysSpec {
             add: true,
             remove_key_ids: vec![id(3)],
+            list_existing: true,
         }),
         JobKind::Unspecified => unreachable!(),
     };
@@ -212,6 +213,7 @@ pub fn job(kind: JobKind) -> pb::Job {
         kind: kind as i32,
         secret_slots: secret_slots(kind, add),
         spec: Some(spec),
+        repo_key_id: None,
     }
 }
 

@@ -267,6 +267,7 @@ pub fn build_job(spec: &JobSpec, ctx: &BuildCtx<'_>) -> Result<pb::Job, SpecErro
                 .iter()
                 .map(|k| Bytes::copy_from_slice(k))
                 .collect(),
+            list_existing: false,
         }),
     };
     let mut slots = vec![pb::SecretSlot {
@@ -286,6 +287,7 @@ pub fn build_job(spec: &JobSpec, ctx: &BuildCtx<'_>) -> Result<pb::Job, SpecErro
         kind: spec.kind() as i32,
         secret_slots: slots,
         spec: Some(job_spec),
+        repo_key_id: None,
     };
     let frame = pb::RepoFrame {
         frame: Some(pb::repo_frame::Frame::Job(job.clone())),

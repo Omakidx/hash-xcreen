@@ -30,8 +30,7 @@ pub struct CommandInfo {
     /// The command's maximum deadline in milliseconds: the value of section 8 where it gives
     /// one, otherwise the value chosen in this table (also listed in section 8). `None` only
     /// for reserved commands whose contract is not written yet, which answer `UNIMPLEMENTED` at
-    /// once and use [`DEFAULT_DEADLINE_MS`]; the W5c-4 commands carry the deadlines of section 6.14
-    /// although they are still reserved.
+    /// once and use [`DEFAULT_DEADLINE_MS`].
     pub max_deadline_ms: Option<u32>,
 }
 
@@ -125,9 +124,9 @@ pub fn command_info(cmd: &Command) -> CommandInfo {
         Command::RestoreStart(_) => info("RestoreStart", A, false, M2),
         Command::RestoreStatus(_) => info("RestoreStatus", R, false, WATCH),
         Command::RestoreConfirm(_) => info("RestoreConfirm", A, true, None),
-        Command::GenerateRecoveryKey(_) => info("GenerateRecoveryKey", A, true, S60),
-        Command::GetRecoveryKeyBox(_) => info("GetRecoveryKeyBox", R, true, S10),
-        Command::ConfirmRecoveryKey(_) => info("ConfirmRecoveryKey", A, true, S10),
+        Command::GenerateRecoveryKey(_) => info("GenerateRecoveryKey", A, false, S60),
+        Command::GetRecoveryKeyBox(_) => info("GetRecoveryKeyBox", R, false, S10),
+        Command::ConfirmRecoveryKey(_) => info("ConfirmRecoveryKey", A, false, S10),
         Command::DiscardRestore(_) => info("DiscardRestore", A, false, M2),
         Command::SetClientPresence(_) => info("SetClientPresence", A, false, S10),
     }

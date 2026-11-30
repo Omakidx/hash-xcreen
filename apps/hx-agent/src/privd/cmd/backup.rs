@@ -719,6 +719,7 @@ pub async fn backup_status<H: BackupHost, E: BackupEnv>(
         watch_ended_by_time: ended_by_time,
         last_verified_unix: history.verified.map_or(0, |v| v.time_unix),
         last_verified_read_data_percent: history.verified.map_or(0, |v| v.read_data_percent),
+        recovery_unconfirmed: false,
     }))
 }
 

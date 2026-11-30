@@ -691,6 +691,7 @@ fn job(kind: pb::JobKind, spec: pb::job::Spec, slots: &[(u32, pb::SecretKind, us
             })
             .collect(),
         spec: Some(spec),
+        repo_key_id: None,
     }
 }
 
@@ -821,6 +822,7 @@ pub fn keys_job(open_with: &[u8], add: Option<&[u8]>, remove: &[Vec<u8>]) -> Job
             pb::job::Spec::Keys(pb::KeysSpec {
                 add: add.is_some(),
                 remove_key_ids: remove.iter().map(|i| Bytes::from(i.clone())).collect(),
+                list_existing: false,
             }),
             &slots,
         ),

@@ -1434,3 +1434,97 @@ fn a_variant_that_may_not_travel_here_is_refused_before_decoding() {
         }
     }
 }
+
+// ----- W5c-4: the key hint and the key reports -----
+
+#[test]
+fn the_key_hint_is_a_non_zero_32_byte_id_and_never_for_init() {
+    let w = Endpoint::Worker;
+    let hinted = |kind: JobKind, hint: Bytes| {
+        let mut j = job(kind);
+        j.repo_key_id = Some(hint);
+        frame(F::Job(j))
+    };
+    for k in KINDS {
+        if k == JobKind::Init {
+            bad(&hinted(k, id(7)), w);
+        } else {
+            ok(&hinted(k, id(7)), w);
+        }
+        bad(&hinted(k, Bytes::from(vec![0u8; 32])), w);
+        bad(&hinted(k, Bytes::from(vec![1u8; 31])), w);
+        bad(&hinted(k, Bytes::from(vec![1u8; 33])), w);
+        bad(&hinted(k, Bytes::new()), w);
+    }
+}
+
+#[test]
+fn the_key_reports_of_a_job_result_are_bounded_and_belong_to_keys() {
+    use repo::check_result_shape as shape;
+    let p = Endpoint::PrivdWorkerLink;
+    let keys_ok = |f: &dyn Fn(&mut pb::JobResult)| {
+        let mut r = result_for(JobKind::Keys);
+        r.key_ids.clear();
+        f(&mut r);
+        result_frame(r)
+    };
+    let keys_failed = |f: &dyn Fn(&mut pb::JobResult)| {
+        let mut r = pb::JobResult {
+            ok: false,
+            error: pb::WorkerError::Engine as i32,
+            ..Default::default()
+        };
+        f(&mut r);
+        result_frame(r)
+    };
+    // added and removed: at most 4 each, 32 bytes, non-zero; allowed on a failure too.
+    let added = |n: u8| keys_ok(&|r| r.added_key_ids = (1..=n).map(id).collect());
+    edge(added(4), added(5), p);
+    let removed = |n: u8| keys_ok(&|r| r.removed_key_ids = (1..=n).map(id).collect());
+    edge(removed(4), removed(5), p);
+    ok(&keys_failed(&|r| r.added_key_ids = vec![id(1)]), p);
+    ok(&keys_failed(&|r| r.removed_key_ids = vec![id(1), id(2)]), p);
+    bad(
+        &keys_ok(&|r| r.added_key_ids = vec![Bytes::from(vec![0u8; 32])]),
+        p,
+    );
+    bad(
+        &keys_ok(&|r| r.removed_key_ids = vec![Bytes::from(vec![1u8; 31])]),
+        p,
+    );
+    // existing ids: at most 16; the opening id is 32 bytes; none of it on a failure.
+    let existing = |n: u8| keys_ok(&|r| r.existing_key_ids = (1..=n).map(id).collect());
+    edge(existing(16), existing(17), p);
+    ok(&keys_ok(&|r| r.opening_key_id = id(9)), p);
+    bad(
+        &keys_ok(&|r| r.opening_key_id = Bytes::from(vec![9u8; 5])),
+        p,
+    );
+    bad(&keys_failed(&|r| r.opening_key_id = id(9)), p);
+    bad(&keys_failed(&|r| r.existing_key_ids = vec![id(9)]), p);
+    bad(&keys_failed(&|r| r.existing_truncated = true), p);
+    ok(&keys_ok(&|r| r.existing_truncated = true), p);
+    // The shape: only a KEYS job reports them, and only a successful one what it found.
+    let mut r = result_for(JobKind::Keys);
+    r.added_key_ids = vec![id(1)];
+    r.removed_key_ids = vec![id(2)];
+    r.opening_key_id = id(3);
+    r.existing_key_ids = vec![id(4)];
+    for kind in KINDS {
+        assert_eq!(shape(kind, &r).is_ok(), kind == JobKind::Keys, "{kind:?}");
+    }
+    let failed = pb::JobResult {
+        ok: false,
+        error: 1,
+        added_key_ids: vec![id(1)],
+        removed_key_ids: vec![id(2)],
+        ..Default::default()
+    };
+    for kind in KINDS {
+        assert_eq!(
+            shape(kind, &failed).is_ok(),
+            kind == JobKind::Keys,
+            "{kind:?}"
+        );
+    }
+}

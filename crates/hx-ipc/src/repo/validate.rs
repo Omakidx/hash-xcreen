@@ -14,10 +14,10 @@
 use super::limits::{
     ID_LEN, INIT_COMPRESSION, INIT_DATAPACK_SIZE_LIMIT, INIT_TREEPACK_SIZE_LIMIT, JOB_ID_LEN,
     MAX_CONFIG_ENTRIES, MAX_CONFIG_KEY_LEN, MAX_CONFIG_VALUE_LEN, MAX_EXCLUDE_LEN, MAX_EXCLUDES,
-    MAX_FOLDER_LEN, MAX_FORGET, MAX_KEY_IDS, MAX_LIST_PAGE_ENTRIES, MAX_MANIFEST_BYTES,
-    MAX_OBJECT_SIZE, MAX_REMOVE_KEY_IDS, MAX_RETRY_AFTER_MS, MAX_SECRET_BYTES, MAX_SECRET_SLOTS,
-    MAX_SNAPSHOTS, MAX_SOFTWARE_LEN, MAX_TAG_LEN, MAX_TAGS, MAX_TEXT_LEN, MIN_SECRET_BYTES,
-    SERVER_ID_LEN, max_object_size,
+    MAX_EXISTING_KEY_IDS, MAX_FOLDER_LEN, MAX_FORGET, MAX_KEY_IDS, MAX_LIST_PAGE_ENTRIES,
+    MAX_MANIFEST_BYTES, MAX_OBJECT_SIZE, MAX_REMOVE_KEY_IDS, MAX_RETRY_AFTER_MS, MAX_SECRET_BYTES,
+    MAX_SECRET_SLOTS, MAX_SNAPSHOTS, MAX_SOFTWARE_LEN, MAX_TAG_LEN, MAX_TAGS, MAX_TEXT_LEN,
+    MIN_SECRET_BYTES, SERVER_ID_LEN, max_object_size,
 };
 use super::{Endpoint, pb};
 use crate::error::FrameError;
@@ -346,6 +346,12 @@ fn validate_job(j: &pb::Job) -> Check {
         }
         _ => return invalid("job: spec does not match kind"),
     }
+    if let Some(id) = &j.repo_key_id {
+        // The hint names the key slot 0 is: there is none for a repository that does not exist
+        // yet (ipc.md 6.14, decision 55).
+        plain_id(id, "job.repo_key_id")?;
+        require(kind != K::Init, "job.repo_key_id: not for INIT")?;
+    }
     validate_slots(kind, add, &j.secret_slots)
 }
 
@@ -434,7 +440,10 @@ fn validate_result(r: &pb::JobResult) -> Check {
             r.snapshot_id.is_empty()
                 && r.entries_unreadable == 0
                 && r.manifest.is_empty()
-                && r.snapshots.is_empty(),
+                && r.snapshots.is_empty()
+                && r.opening_key_id.is_empty()
+                && r.existing_key_ids.is_empty()
+                && !r.existing_truncated,
             "result: payload on failure",
         )?;
     }
@@ -446,6 +455,28 @@ fn validate_result(r: &pb::JobResult) -> Check {
     r.key_ids
         .iter()
         .try_for_each(|id| plain_id(id, "result.key_ids"))?;
+    require(r.added_key_ids.len() <= MAX_KEY_IDS, "result.added_key_ids")?;
+    require(
+        r.removed_key_ids.len() <= MAX_REMOVE_KEY_IDS,
+        "result.removed_key_ids",
+    )?;
+    r.added_key_ids
+        .iter()
+        .try_for_each(|id| plain_id(id, "result.added_key_ids"))?;
+    r.removed_key_ids
+        .iter()
+        .try_for_each(|id| plain_id(id, "result.removed_key_ids"))?;
+    require(
+        r.opening_key_id.is_empty() || plain_id(&r.opening_key_id, "result.opening_key_id").is_ok(),
+        "result.opening_key_id",
+    )?;
+    require(
+        r.existing_key_ids.len() <= MAX_EXISTING_KEY_IDS,
+        "result.existing_key_ids",
+    )?;
+    r.existing_key_ids
+        .iter()
+        .try_for_each(|id| plain_id(id, "result.existing_key_ids"))?;
     require(r.manifest.len() <= MAX_MANIFEST_BYTES, "result.manifest")?;
     require(r.snapshots.len() <= MAX_SNAPSHOTS, "result.snapshots")?;
     for s in &r.snapshots {
@@ -484,6 +515,17 @@ pub fn check_result_shape(kind: pb::JobKind, r: &pb::JobResult) -> Check {
     require(
         r.entries_unreadable == 0 || (r.ok && kind == K::Backup),
         "result.entries_unreadable: does not match the job kind",
+    )?;
+    // The key reports of W5c-4: what a `KEYS` job added and removed (also when it failed), and,
+    // for a successful one, what it found.
+    require(
+        (r.added_key_ids.is_empty() && r.removed_key_ids.is_empty()) || kind == K::Keys,
+        "result.added_key_ids: does not match the job kind",
+    )?;
+    require(
+        (r.opening_key_id.is_empty() && r.existing_key_ids.is_empty() && !r.existing_truncated)
+            || (r.ok && kind == K::Keys),
+        "result.opening_key_id: does not match the job kind",
     )
 }
 

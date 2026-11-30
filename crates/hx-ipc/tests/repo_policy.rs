@@ -165,6 +165,7 @@ fn removals_bound_to_ids_in_the_spec() {
     let spec = Spec::Keys(pb::KeysSpec {
         add: true,
         remove_key_ids: vec![id(3)],
+        list_existing: false,
     });
     for (b, want) in [(3, A), (1, D), (0xEE, D)] {
         assert_eq!(
@@ -192,6 +193,7 @@ fn removals_bound_to_ids_in_the_spec() {
     let keys_spec = Spec::Keys(pb::KeysSpec {
         add: false,
         remove_key_ids: vec![id(1)],
+        list_existing: false,
     });
     assert_eq!(
         check_op(K::ForgetPrune, Some(&keys_spec), &remove(T::Snapshot, 1)),
