@@ -199,11 +199,12 @@ fn init_worker(seen: Seen) -> impl Fn(&mut WorkerPeer) + Send + Sync + 'static {
     }
 }
 
-/// A `KEYS` worker: it adds `new`, "removes" what the job names and reports `existing`.
-fn keys_worker(
+/// A `KEYS` worker that reports **exactly** `listing` as the keys it found (and the host key as
+/// the one that opened the repository): the tests of reconciliation choose what is missing.
+fn listing_worker(
     seen: Seen,
     new: [u8; 32],
-    existing: Vec<[u8; 32]>,
+    listing: Vec<[u8; 32]>,
     truncated: bool,
 ) -> impl Fn(&mut WorkerPeer) + Send + Sync + 'static {
     move |w| {
@@ -213,19 +214,60 @@ fn keys_worker(
         let Some(rpb::job::Spec::Keys(spec)) = &w.job.spec else {
             panic!("not a KEYS job");
         };
-        // No listing (an empty `existing`) reports no opening key either: privd then has nothing
-        // to discover or reconcile. A test that wants a listing gives one.
-        let listing = !existing.is_empty() || truncated;
         w.finish_ok(rpb::JobResult {
             added_key_ids: vec![Bytes::copy_from_slice(&new)],
             removed_key_ids: spec.remove_key_ids.clone(),
-            opening_key_id: if listing {
-                Bytes::copy_from_slice(&HOST)
-            } else {
-                Bytes::new()
-            },
-            existing_key_ids: existing.iter().map(|e| Bytes::copy_from_slice(e)).collect(),
+            opening_key_id: Bytes::copy_from_slice(&HOST),
+            existing_key_ids: listing.iter().map(|e| Bytes::copy_from_slice(e)).collect(),
             existing_truncated: truncated,
+            ..Default::default()
+        });
+    }
+}
+
+/// A `KEYS` worker with the shape of the real one: it adds `new`, "removes" what the job names,
+/// and reports the host key as the opening key and, as the keys it found **before** the add and
+/// the removals, what the record holds that is not removed (live recovery keys, orphans, unknown
+/// ids) plus `extra`, at most 16 of them (`truncated` says more were found).
+fn keys_worker(
+    k: &K,
+    seen: Seen,
+    new: [u8; 32],
+    extra: Vec<[u8; 32]>,
+    truncated: bool,
+) -> impl Fn(&mut WorkerPeer) + Send + Sync + 'static {
+    let runner = k.rig.runner.clone();
+    move |w| {
+        seen.lock()
+            .unwrap()
+            .push((w.job.clone(), w.secrets.clone()));
+        let Some(rpb::job::Spec::Keys(spec)) = &w.job.spec else {
+            panic!("not a KEYS job");
+        };
+        let mut listing: Vec<Bytes> = extra.iter().map(|e| Bytes::copy_from_slice(e)).collect();
+        if let Some(rec) = runner.keys().load("main").unwrap() {
+            let ids = rec
+                .live()
+                .map(|k| k.rustic_key_id.clone())
+                .chain(rec.orphan_key_ids.iter().cloned())
+                .chain(rec.unknown_key_ids.iter().cloned());
+            for id in ids {
+                if let Some(raw) = hx_agent::privd::backup::slot::parse_hex32(&id) {
+                    let raw = Bytes::copy_from_slice(&raw);
+                    if !listing.contains(&raw) {
+                        listing.push(raw);
+                    }
+                }
+            }
+        }
+        let cut = listing.len() > 16;
+        listing.truncate(16);
+        w.finish_ok(rpb::JobResult {
+            added_key_ids: vec![Bytes::copy_from_slice(&new)],
+            removed_key_ids: spec.remove_key_ids.clone(),
+            opening_key_id: Bytes::copy_from_slice(&HOST),
+            existing_key_ids: listing,
+            existing_truncated: truncated || cut,
             ..Default::default()
         });
     }
@@ -470,7 +512,7 @@ async fn a_key_that_cannot_be_sealed_fails_an_init_and_a_keys_job_and_stays_an_o
     with_keys(&k, 1, 1);
     k.boxes.set_seal_fault(true);
     k.rig
-        .worker(keys_worker(Seen::default(), REC2, vec![], false));
+        .worker(keys_worker(&k, Seen::default(), REC2, vec![], false));
     let g = k.generate(Role::Gateway, req()).await.unwrap();
     k.done().await;
     let h = k.rig.runner.history("main");
@@ -485,7 +527,7 @@ async fn a_key_that_cannot_be_sealed_fails_an_init_and_a_keys_job_and_stays_an_o
     k.boxes.set_seal_fault(false);
     let seen = Seen::default();
     k.rig
-        .worker(keys_worker(seen.clone(), [0x23; 32], vec![], false));
+        .worker(keys_worker(&k, seen.clone(), [0x23; 32], vec![], false));
     k.generate(Role::Gateway, req()).await.unwrap();
     k.done().await;
     assert_eq!(removal_ids(&seen), vec![REC2.to_vec()]);
@@ -606,7 +648,7 @@ async fn a_later_call_runs_an_add_only_keys_job_with_the_hint_and_the_discovery(
     let seen = Seen::default();
     let stranger = [0x77; 32];
     k.rig
-        .worker(keys_worker(seen.clone(), REC2, vec![stranger], false));
+        .worker(keys_worker(&k, seen.clone(), REC2, vec![stranger], false));
     let g = k.generate(Role::Gateway, req()).await.unwrap();
     assert_eq!(g.kind, pb::BackupJobKind::Keys as i32);
     k.done().await;
@@ -637,7 +679,7 @@ async fn discovery_records_at_most_16_others_and_never_fails_the_job() {
     with_keys(&k, 1, 1);
     let others: Vec<[u8; 32]> = (0..16u8).map(|i| [0x50 + i; 32]).collect();
     k.rig
-        .worker(keys_worker(Seen::default(), REC2, others.clone(), true));
+        .worker(keys_worker(&k, Seen::default(), REC2, others.clone(), true));
     k.generate(Role::Gateway, req()).await.unwrap();
     k.done().await;
     let r = k.record().unwrap();
@@ -699,7 +741,7 @@ async fn a_failed_keys_job_records_what_it_added_and_removed_before_anything_els
     // The next KEYS job removes the orphan first.
     let seen = Seen::default();
     k.rig
-        .worker(keys_worker(seen.clone(), [0x23; 32], vec![], false));
+        .worker(keys_worker(&k, seen.clone(), [0x23; 32], vec![], false));
     k.generate(Role::Gateway, req()).await.unwrap();
     k.done().await;
     assert_eq!(removal_ids(&seen), vec![REC2.to_vec()]);
@@ -722,7 +764,7 @@ async fn gateway_is_refused_at_two_delivered_keys_or_more_orphans_than_one_job_r
     assert_eq!(code_of(k.generate(Role::Gateway, req()).await), limit);
     // Admin is not subject to the cap.
     k.rig
-        .worker(keys_worker(Seen::default(), REC2, vec![], false));
+        .worker(keys_worker(&k, Seen::default(), REC2, vec![], false));
     k.generate(Role::Admin, req()).await.unwrap();
     k.done().await;
     // One delivered key and 4 orphans: the removal list can take them all; 5 cannot.
@@ -730,7 +772,7 @@ async fn gateway_is_refused_at_two_delivered_keys_or_more_orphans_than_one_job_r
     with_keys(&k, 1, 1);
     k.put_record(|r| r.orphan_key_ids = (0..4u8).map(|i| hexs(&[0x60 + i; 32])).collect());
     k.rig
-        .worker(keys_worker(Seen::default(), REC2, vec![], false));
+        .worker(keys_worker(&k, Seen::default(), REC2, vec![], false));
     k.generate(Role::Gateway, req()).await.unwrap();
     k.done().await;
     let k = K::new().await;
@@ -761,7 +803,8 @@ async fn undelivered_keys_count_as_orphans_unless_their_box_is_still_held() {
         },
     );
     let seen = Seen::default();
-    k.rig.worker(keys_worker(seen.clone(), REC2, vec![], false));
+    k.rig
+        .worker(keys_worker(&k, seen.clone(), REC2, vec![], false));
     k.generate(Role::Gateway, req()).await.unwrap();
     k.done().await;
     assert_eq!(
@@ -790,7 +833,8 @@ async fn the_removal_list_is_the_admins_ids_then_orphans_then_undelivered_at_mos
         r.recovery_keys[0].confirmed = true;
     });
     let seen = Seen::default();
-    k.rig.worker(keys_worker(seen.clone(), REC2, vec![], false));
+    k.rig
+        .worker(keys_worker(&k, seen.clone(), REC2, vec![], false));
     let mut r = req();
     // The Admin names an unknown id, a live key and a key the automatic list would also hold.
     r.remove_key_ids = vec![
@@ -835,7 +879,8 @@ async fn four_undelivered_keys_never_push_an_admins_id_off_the_list() {
         r.recovery_keys[0].confirmed = true;
     });
     let seen = Seen::default();
-    k.rig.worker(keys_worker(seen.clone(), REC2, vec![], false));
+    k.rig
+        .worker(keys_worker(&k, seen.clone(), REC2, vec![], false));
     let mut r = req();
     r.remove_key_ids = vec![Bytes::copy_from_slice(&[0x70; 32])];
     k.generate(Role::Admin, r).await.unwrap();
@@ -860,7 +905,7 @@ async fn a_box_held_unread_counts_toward_the_gateway_limit() {
     let k = K::new().await;
     with_keys(&k, 1, 1); // one delivered key
     k.rig
-        .worker(keys_worker(Seen::default(), REC2, vec![], false));
+        .worker(keys_worker(&k, Seen::default(), REC2, vec![], false));
     k.generate(Role::Gateway, req()).await.unwrap();
     k.done().await;
     // The new key is unread but its box is held: with the delivered one that is two.
@@ -871,7 +916,7 @@ async fn a_box_held_unread_counts_toward_the_gateway_limit() {
     );
     // Admin is not subject to it.
     k.rig
-        .worker(keys_worker(Seen::default(), [0x23; 32], vec![], false));
+        .worker(keys_worker(&k, Seen::default(), [0x23; 32], vec![], false));
     k.generate(Role::Admin, req()).await.unwrap();
     k.done().await;
 }
@@ -931,6 +976,13 @@ async fn a_key_report_that_breaks_the_rules_fails_the_job_and_changes_nothing() 
             rpb::JobResult {
                 added_key_ids: vec![id32(0x81)],
                 removed_key_ids: vec![id32(0x30)],
+                ..Default::default()
+            },
+        ),
+        (
+            "a successful result without the opening key (no listing)",
+            rpb::JobResult {
+                added_key_ids: vec![id32(0x81)],
                 ..Default::default()
             },
         ),
@@ -1028,8 +1080,12 @@ async fn a_complete_listing_never_changes_a_key_the_user_holds() {
             sealed: vec![0; 78],
         },
     );
-    k.rig
-        .worker(keys_worker(Seen::default(), REC2, vec![[0x77; 32]], false));
+    k.rig.worker(listing_worker(
+        Seen::default(),
+        REC2,
+        vec![[0x77; 32]],
+        false,
+    ));
     k.generate(Role::Admin, req()).await.unwrap();
     k.done().await;
     let r = k.record().unwrap();
@@ -1055,7 +1111,7 @@ async fn what_the_cap_leaves_on_the_list_is_reconciled_when_the_listing_is_compl
     k.put_record(|r| r.orphan_key_ids = (0..5u8).map(|i| hexs(&[0x60 + i; 32])).collect());
     let seen = Seen::default();
     k.rig
-        .worker(keys_worker(seen.clone(), REC2, vec![[0x30; 32]], false));
+        .worker(listing_worker(seen.clone(), REC2, vec![[0x30; 32]], false));
     k.generate(Role::Admin, req()).await.unwrap();
     k.done().await;
     assert_eq!(removal_ids(&seen).len(), 4, "the cap");
@@ -1075,7 +1131,7 @@ async fn a_removed_key_listed_again_is_unknown_and_an_admin_can_remove_it() {
         r.recovery_keys[0].confirmed = true;
         r.recovery_keys[1].removed = true;
     });
-    k.rig.worker(keys_worker(
+    k.rig.worker(listing_worker(
         Seen::default(),
         REC2,
         vec![[0x30; 32], [0x31; 32]],
@@ -1090,7 +1146,7 @@ async fn a_removed_key_listed_again_is_unknown_and_an_admin_can_remove_it() {
     // The Admin removes it: the id was never a live key.
     let seen = Seen::default();
     k.rig
-        .worker(keys_worker(seen.clone(), [0x23; 32], vec![], false));
+        .worker(keys_worker(&k, seen.clone(), [0x23; 32], vec![], false));
     let mut rm = req();
     rm.remove_key_ids = vec![Bytes::copy_from_slice(&[0x31; 32])];
     k.generate(Role::Admin, rm).await.unwrap();
@@ -1105,8 +1161,12 @@ async fn a_stale_unknown_id_absent_from_a_complete_listing_is_forgotten_and_a_cu
     let k = K::new().await;
     with_keys(&k, 1, 1);
     k.put_record(|r| r.unknown_key_ids = vec![hexs(&[0x70; 32])]);
-    k.rig
-        .worker(keys_worker(Seen::default(), REC2, vec![[0x30; 32]], false));
+    k.rig.worker(listing_worker(
+        Seen::default(),
+        REC2,
+        vec![[0x30; 32]],
+        false,
+    ));
     k.generate(Role::Admin, req()).await.unwrap();
     k.done().await;
     assert!(k.record().unwrap().unknown_key_ids.is_empty());
@@ -1114,8 +1174,12 @@ async fn a_stale_unknown_id_absent_from_a_complete_listing_is_forgotten_and_a_cu
     let k = K::new().await;
     with_keys(&k, 2, 2);
     k.put_record(|r| r.unknown_key_ids = vec![hexs(&[0x70; 32])]);
-    k.rig
-        .worker(keys_worker(Seen::default(), REC2, vec![[0x30; 32]], true));
+    k.rig.worker(listing_worker(
+        Seen::default(),
+        REC2,
+        vec![[0x30; 32]],
+        true,
+    ));
     k.generate(Role::Admin, req()).await.unwrap();
     k.done().await;
     let r = k.record().unwrap();
@@ -1145,7 +1209,8 @@ async fn a_record_that_changes_while_planning_is_planned_again_and_three_changes
         }
     }));
     let seen = Seen::default();
-    k.rig.worker(keys_worker(seen.clone(), REC2, vec![], false));
+    k.rig
+        .worker(keys_worker(&k, seen.clone(), REC2, vec![], false));
     k.generate(Role::Admin, req()).await.unwrap();
     k.done().await;
     assert_eq!(calls.load(Ordering::SeqCst), 2, "planned twice");
@@ -1220,7 +1285,8 @@ async fn an_admins_key_job_clears_a_missing_repository_and_gateways_stays_refuse
     );
     // The Admin's call runs as an add-only KEYS job; a job that succeeds clears the flag.
     let seen = Seen::default();
-    k.rig.worker(keys_worker(seen.clone(), REC2, vec![], false));
+    k.rig
+        .worker(keys_worker(&k, seen.clone(), REC2, vec![], false));
     let g = k.generate(Role::Admin, req()).await.unwrap();
     assert_eq!(g.kind, pb::BackupJobKind::Keys as i32);
     k.done().await;
@@ -1379,7 +1445,7 @@ async fn an_admin_may_remove_only_known_live_or_unknown_ids_never_the_host_key()
     // listing can show the key again (decision 64).
     k.put_record(|r| r.recovery_keys[1].removed = true);
     k.rig
-        .worker(keys_worker(Seen::default(), REC2, vec![], false));
+        .worker(keys_worker(&k, Seen::default(), REC2, vec![], false));
     k.generate(Role::Admin, invalid(vec![[0x31; 32]]))
         .await
         .unwrap();
@@ -1415,7 +1481,7 @@ async fn the_removal_guard_needs_a_confirmed_or_admin_read_key_to_stay_unless_th
     // The Admin supplying the key to print (the CLI always does) satisfies it.
     let throwaway = OwnerSecretKey::generate().unwrap();
     k.rig
-        .worker(keys_worker(Seen::default(), REC2, vec![], false));
+        .worker(keys_worker(&k, Seen::default(), REC2, vec![], false));
     let mut with_recipient = r.clone();
     with_recipient.recipient_public_key =
         Some(Bytes::copy_from_slice(throwaway.public_key().as_bytes()));
@@ -1426,7 +1492,7 @@ async fn the_removal_guard_needs_a_confirmed_or_admin_read_key_to_stay_unless_th
     with_keys(&k, 2, 2);
     k.put_record(|r| r.recovery_keys[1].box_read_by = BoxReadBy::Admin);
     k.rig
-        .worker(keys_worker(Seen::default(), REC2, vec![], false));
+        .worker(keys_worker(&k, Seen::default(), REC2, vec![], false));
     k.generate(Role::Admin, r).await.unwrap();
     k.done().await;
     assert!(k.record().unwrap().recovery_keys[0].removed);
@@ -1440,7 +1506,7 @@ async fn adopt_existing_writes_the_record_from_what_the_job_found() {
     let seen = Seen::default();
     let others = vec![[0x71; 32], [0x72; 32]];
     k.rig
-        .worker(keys_worker(seen.clone(), REC1, others.clone(), false));
+        .worker(keys_worker(&k, seen.clone(), REC1, others.clone(), false));
     let mut r = req();
     r.adopt_existing = Some(true);
     let g = k.generate(Role::Admin, r).await.unwrap();
@@ -1486,8 +1552,13 @@ async fn an_adoption_that_fails_or_finds_too_many_keys_writes_nothing() {
         ErrorCode::NotFound
     );
     // More than 16 others: the job fails, nothing is written.
-    k.rig
-        .worker(keys_worker(Seen::default(), REC1, vec![[0x71; 32]], true));
+    k.rig.worker(keys_worker(
+        &k,
+        Seen::default(),
+        REC1,
+        vec![[0x71; 32]],
+        true,
+    ));
     let g = k.generate(Role::Admin, r).await.unwrap();
     k.done().await;
     assert!(k.record().is_none());

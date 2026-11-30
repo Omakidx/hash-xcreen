@@ -367,7 +367,7 @@ fn plan_removals(
         let unknown = rec.unknown_key_ids.contains(&id);
         if id == rec.host_key_id || !(live || unknown) {
             return Err(CmdError::invalid(
-                "generate_recovery_key.remove_key_ids: only a live recovery key or an unknown key of this repository can be removed, never the host key",
+                "generate_recovery_key.remove_key_ids: only a recovery key (live or recorded as removed) or an unknown key of this repository can be removed, never the host key",
             ));
         }
         if !list.contains(&id) {
@@ -544,7 +544,11 @@ fn finish<H: BackupHost, E: BackupEnv>(
         || existing.contains(&rec0.host_key_id)
         || worker.is_some_and(|w| {
             !w.opening_key_id.is_empty() && hex(&w.opening_key_id) != rec0.host_key_id
-        }) {
+        })
+        // A successful job that asked for a listing must report who opened the repository:
+        // leaving it out would switch discovery and reconciliation off (decision 61).
+        || (ok && worker.is_none_or(|w| w.opening_key_id.is_empty()))
+    {
         Some("the worker's key report breaks the rules of a KEYS job")
     } else {
         None
@@ -615,6 +619,11 @@ fn finish<H: BackupHost, E: BackupEnv>(
             for g in &gone.missing {
                 env.audit(&format!(
                     "recovery key {g} is missing from the repository's listing; it stays recorded as it was"
+                ));
+            }
+            for g in &gone.overflow {
+                env.audit(&format!(
+                    "recovery key {g} is listed again but the unknown-key list is full; it is not recorded"
                 ));
             }
             for g in &gone.back {

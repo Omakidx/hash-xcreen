@@ -205,7 +205,8 @@ fn move_aside(env: &mut Env<'_>, p: &mut PrivdConn, id: &str) -> Result<Vec<Stri
 }
 
 /// Test hooks (the `test-support` feature only): the forward rename of this record fails, and
-/// every rollback rename fails.
+/// every rollback rename fails. They are process-wide: tests that set them hold a lock and reset
+/// them when they end (a guard), and still want a process of their own (nextest's default).
 #[cfg(any(test, feature = "test-support"))]
 pub static RENAME_FAULT: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
 /// See [`RENAME_FAULT`].
@@ -350,11 +351,21 @@ fn report_failure(
     }
     if !moved.is_empty() {
         let dir = env.config.state_dir.join("backup").join(a.id);
-        text.push_str(&format!(
-            "hx-agent: the old records were moved aside; to put them back, move each *.old file in {} back to its name ({})\n",
-            dir.display(),
-            moved.join(", ")
-        ));
+        // Moving `keys.json.old` back would overwrite a new repository's record: the hint is for
+        // a failure before the key job wrote one (decision 63).
+        if std::fs::symlink_metadata(dir.join("keys.json")).is_err() {
+            text.push_str(&format!(
+                "hx-agent: the old records were moved aside; to put them back, move each *.old file in {} back to its name ({})\n",
+                dir.display(),
+                moved.join(", ")
+            ));
+        } else {
+            text.push_str(&format!(
+                "hx-agent: a new repository was (or may have been) created; the *.old files in {} belong to the old one and must not be moved back over the new records ({})\n",
+                dir.display(),
+                moved.join(", ")
+            ));
+        }
     }
     let _ = std::io::Write::write_all(env.err, text.as_bytes());
 }

@@ -154,6 +154,8 @@ struct Knobs {
     job_running: bool,
     /// `GenerateRecoveryKey` does not apply the removals it was asked for.
     ignore_removals: bool,
+    /// `GenerateRecoveryKey` writes the new repository's `keys.json`, as an INIT does.
+    write_record: bool,
 }
 
 struct Stand {
@@ -183,6 +185,19 @@ async fn stand(knobs: Knobs) -> Stand {
                 Some(Command::GenerateRecoveryKey(g)) => {
                     if let Some(pk) = &g.recipient_public_key {
                         *to.lock().unwrap() = Some(OwnerPublicKey::from_bytes(pk).unwrap());
+                    }
+                    if knobs.write_record {
+                        let store = KeysStore::new(
+                            BackupDirs::new(&state),
+                            Arc::new(hx_agent::privd::backup::clock::ManualMono::new()),
+                        );
+                        store
+                            .update("main", |r| {
+                                let mut rec = KeysRecord::new(&HOST, 1_800_000_000);
+                                rec.issue(&hex(&REC), &hex(&JOB), 1_800_000_001);
+                                *r = Some(rec);
+                            })
+                            .unwrap();
                     }
                     // What the real job does to the record before the box exists.
                     if !g.remove_key_ids.is_empty() && !knobs.ignore_removals {
@@ -264,6 +279,20 @@ async fn stand(knobs: Knobs) -> Stand {
     let mut cfg = unreachable_config(dir.path());
     cfg.privd_socket = p.path.clone();
     Stand { _dir: dir, cfg, p }
+}
+
+/// The fault switches of `--new-repository` are process-wide: the tests that move records hold
+/// this lock (so threads of one `cargo test` process do not see each other's faults), and the
+/// guard resets the switches when the test ends, even by a panic.
+static MOVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct Faults;
+
+impl Drop for Faults {
+    fn drop(&mut self) {
+        *hx_agent::cli::RENAME_FAULT.lock().unwrap() = None;
+        hx_agent::cli::ROLLBACK_FAULT.store(false, Ordering::SeqCst);
+    }
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -538,6 +567,7 @@ fn seed_all_records(s: &Stand) {
 
 #[tokio::test]
 async fn new_repository_moves_the_old_records_aside_after_a_yes_and_then_generates() {
+    let _lock = MOVE_LOCK.lock().await;
     let s = stand(Knobs::default()).await;
     seed_all_records(&s);
     let (r, _) = cli_tty(
@@ -566,6 +596,7 @@ async fn new_repository_moves_the_old_records_aside_after_a_yes_and_then_generat
 
 #[tokio::test]
 async fn new_repository_needs_a_yes_no_job_and_no_earlier_old_file() {
+    let _lock = MOVE_LOCK.lock().await;
     // Declined: nothing moves, nothing is generated.
     let s = stand(Knobs::default()).await;
     seed_all_records(&s);
@@ -701,6 +732,7 @@ async fn two_prefixes_of_one_key_are_refused_before_anything_is_sent() {
 
 #[tokio::test]
 async fn new_repository_is_refused_on_a_healthy_record_and_allowed_on_a_corrupt_one() {
+    let _lock = MOVE_LOCK.lock().await;
     // A healthy record: the repository is there; nothing moves and nothing is sent.
     let s = stand(Knobs::default()).await;
     seed_keys(&s, |r| r.issue(&hex(&REC), &hex(&JOB), 1));
@@ -740,6 +772,7 @@ async fn new_repository_is_refused_on_a_healthy_record_and_allowed_on_a_corrupt_
 
 #[tokio::test]
 async fn a_repository_that_exists_after_the_move_is_told_how_to_put_the_records_back() {
+    let _lock = MOVE_LOCK.lock().await;
     let s = stand(Knobs {
         repository_exists: true,
         ..Default::default()
@@ -760,6 +793,7 @@ async fn a_repository_that_exists_after_the_move_is_told_how_to_put_the_records_
 
 #[tokio::test]
 async fn a_failed_key_job_still_reports_which_removals_happened_and_the_way_back() {
+    let _lock = MOVE_LOCK.lock().await;
     // The job removed the ids and then the box could not be had: the CLI says so.
     let s = stand(Knobs {
         repository_exists: true,
@@ -804,6 +838,8 @@ async fn a_failed_key_job_still_reports_which_removals_happened_and_the_way_back
 
 #[tokio::test]
 async fn a_move_aside_that_fails_is_rolled_back_and_a_failed_rollback_is_reported() {
+    let _lock = MOVE_LOCK.lock().await;
+    let _faults = Faults;
     // Each nextest test is its own process, so the switches do not reach other tests.
     // Rolled back: the third record cannot be moved, the first two are put back.
     let s = stand(Knobs::default()).await;
@@ -853,4 +889,35 @@ async fn adopt_existing_tells_the_operator_that_unknown_keys_count_against_the_l
         "{}",
         r.stdout
     );
+}
+
+#[tokio::test]
+async fn once_a_new_repositorys_record_exists_the_old_files_are_not_to_be_moved_back() {
+    let _lock = MOVE_LOCK.lock().await;
+    // The INIT wrote the new keys.json, then the box did not open: moving keys.json.old back
+    // would overwrite the new record.
+    let s = stand(Knobs {
+        write_record: true,
+        wrong_sealer: true,
+        ..Default::default()
+    })
+    .await;
+    seed_all_records(&s);
+    let (r, shown) = cli_tty(
+        &s.cfg,
+        &["backup", "recovery-key", "--new-repository"],
+        &["yes", ""],
+    )
+    .await;
+    assert_eq!(r.code, 1, "{r:?}");
+    assert!(shown.is_empty());
+    assert!(
+        r.stderr
+            .contains("must not be moved back over the new records"),
+        "{}",
+        r.stderr
+    );
+    assert!(!r.stderr.contains("put them back"), "{}", r.stderr);
+    assert!(records_dir(&s).join("keys.json").exists());
+    assert!(records_dir(&s).join("keys.json.old").exists());
 }

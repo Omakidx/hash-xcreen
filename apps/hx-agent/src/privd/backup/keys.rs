@@ -82,6 +82,8 @@ pub struct Reconciled {
     pub missing: Vec<String>,
     /// Keys recorded as removed that the listing shows again: now unknown ids.
     pub back: Vec<String>,
+    /// Such keys that did not fit the bound of [`MAX_UNKNOWN`] (audited, not recorded).
+    pub overflow: Vec<String>,
 }
 
 /// The most ids `unknown_key_ids` holds in all (decision 62).
@@ -277,9 +279,14 @@ impl KeysRecord {
             .map(|k| k.rustic_key_id.clone())
             .collect();
         for id in again {
-            if !self.unknown_key_ids.contains(&id) && self.unknown_key_ids.len() < MAX_UNKNOWN {
+            if self.unknown_key_ids.contains(&id) {
+                continue;
+            }
+            if self.unknown_key_ids.len() < MAX_UNKNOWN {
                 self.unknown_key_ids.push(id.clone());
                 out.back.push(id);
+            } else {
+                out.overflow.push(id);
             }
         }
         out
@@ -670,6 +677,21 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_key_listed_again_past_the_bound_is_reported_not_recorded() {
+        let mut r = KeysRecord::new(&[1; 32], 1);
+        r.issue(&id(2), &hex(&[1; 16]), 1);
+        r.recovery_keys[0].removed = true;
+        r.unknown_key_ids = (0..MAX_UNKNOWN as u8).map(|i| id(100 + i)).collect();
+        let present: HashSet<String> = std::iter::once(id(2))
+            .chain(r.unknown_key_ids.iter().cloned())
+            .collect();
+        let out = r.reconcile(&present, &|_| false);
+        assert!(out.back.is_empty());
+        assert_eq!(out.overflow, vec![id(2)]);
+        assert_eq!(r.unknown_key_ids.len(), MAX_UNKNOWN);
+    }
+
+    #[test]
     fn a_removed_key_that_is_listed_again_comes_back_as_unknown() {
         let mut r = KeysRecord::new(&[1; 32], 1);
         r.issue(&id(2), &hex(&[1; 16]), 1);
@@ -705,12 +727,20 @@ mod tests {
 
     #[test]
     fn a_failed_directory_sync_after_the_rename_is_a_warning_not_an_error() {
-        // Each nextest test runs in its own process, so the switch is harmless to the others.
+        /// Switches the fault off again when the test ends, even by a panic.
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SYNC_FAULT.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        // The fault only turns an fsync into a warning, so another test that writes a record at
+        // the same time (threads of one `cargo test` process) is not affected either way.
         SYNC_FAULT.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _reset = Reset;
         let (_t, s) = dirs();
         s.update("main", |r| *r = Some(KeysRecord::new(&[1; 32], 1)))
             .expect("the rename succeeded, so the write did");
-        SYNC_FAULT.store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(s.load("main").unwrap().unwrap().host_key(), Some([1; 32]));
         assert!(!s.path("main").unwrap().with_extension("json.tmp").exists());
     }
