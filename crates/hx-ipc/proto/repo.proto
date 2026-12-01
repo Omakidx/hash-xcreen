@@ -190,6 +190,9 @@ message Job {
     CheckSpec check = 16;
     KeysSpec keys = 17;
   }
+  // 32 bytes, optional (W5c-4, docs/ipc.md 6.14 and decision 55): the rustic key id that slot 0 is.
+  // The worker opens the repository with that one key file. Never set for INIT.
+  optional bytes repo_key_id = 4;
 }
 
 message SecretSlot {
@@ -268,6 +271,8 @@ message KeysSpec {
   bool add = 1;
   // At most 4, 32 bytes each, named by privd.
   repeated bytes remove_key_ids = 2;
+  // W5c-4: also report opening_key_id and existing_key_ids (docs/ipc.md 6.14, decision 53).
+  bool list_existing = 3;
 }
 
 // ----- repository requests (section 27, section 29) -----
@@ -409,6 +414,16 @@ message JobResult {
   repeated SnapshotInfo snapshots = 11;
   // BACKUP, successful: source entries skipped because they could not be read.
   uint64 entries_unreadable = 12;
+  // KEYS (also when failed), W5c-4: the key ids the job actually added and actually removed
+  // (an id the repository did not have counts as removed). At most 4 each, 32 bytes each.
+  repeated bytes added_key_ids = 13;
+  repeated bytes removed_key_ids = 14;
+  // KEYS with list_existing, successful: the key file that opened the repository (32 bytes), and
+  // the other key ids found right after the open (at most 16, ascending); existing_truncated when
+  // there were more.
+  bytes opening_key_id = 15;
+  repeated bytes existing_key_ids = 16;
+  bool existing_truncated = 17;
 }
 
 message SnapshotInfo {

@@ -102,6 +102,7 @@ pub fn job(kind: pb::JobKind) -> pb::Job {
         pb::JobKind::Keys => Spec::Keys(pb::KeysSpec {
             add: true,
             remove_key_ids: vec![id(3)],
+            list_existing: true,
         }),
     };
     let two = matches!(kind, pb::JobKind::Init | pb::JobKind::Keys);
@@ -127,6 +128,7 @@ pub fn job(kind: pb::JobKind) -> pb::Job {
             vec![slot(0)]
         },
         spec: Some(spec),
+        repo_key_id: None,
     }
 }
 

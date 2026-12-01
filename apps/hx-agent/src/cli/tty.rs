@@ -26,6 +26,18 @@ pub trait Prompter {
 
     /// Reads one visible line (a confirmation).
     fn line(&mut self, prompt: &str) -> Result<String, CliError>;
+
+    /// Whether there is a terminal to show a secret on. A prompter without one (the default)
+    /// cannot [`Prompter::show_secret`].
+    fn has_terminal(&self) -> bool {
+        false
+    }
+
+    /// Writes `text` on the controlling terminal and nowhere else: never to standard output or
+    /// standard error, which may be redirected to a file or a log. Used for the recovery key.
+    fn show_secret(&mut self, _text: &str) -> Result<(), CliError> {
+        Err(CliError::Declined("no terminal to show it on".into()))
+    }
 }
 
 /// A terminal device: `/dev/tty` (the controlling terminal) in production; tests point it at
@@ -136,6 +148,17 @@ impl Prompter for TtyPrompter {
         let _ = tty.write_all(b"\n");
         drop(guard);
         result.map(|()| buf)
+    }
+
+    fn has_terminal(&self) -> bool {
+        open_tty(&self.path).is_ok()
+    }
+
+    fn show_secret(&mut self, text: &str) -> Result<(), CliError> {
+        let mut tty = open_tty(&self.path)?;
+        tty.write_all(text.as_bytes())
+            .and_then(|()| tty.flush())
+            .map_err(no_tty)
     }
 
     fn line(&mut self, prompt: &str) -> Result<String, CliError> {

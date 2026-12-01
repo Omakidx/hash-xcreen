@@ -63,10 +63,17 @@ async fn running(rig: &Rig) {
 }
 
 async fn rates_are(rig: &Rig, want: &[u64]) {
-    rig.until("the rates sent to the Drive helper", || {
-        rig.drive.rates() == want
-    })
-    .await;
+    let t = std::time::Instant::now();
+    while rig.drive.rates() != want {
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "timed out waiting for the rates {want:?}; sent {:?}; job {:?}; audit:\n{}",
+            rig.drive.rates(),
+            rig.runner.current("main").map(|s| s.state),
+            rig.audit()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 // ----- presence and the rate --------------------------------------------------------------------
@@ -157,17 +164,17 @@ async fn a_presence_that_is_not_refreshed_expires_after_15_minutes_and_the_cap_l
     rates_are(&rig, &[DEFAULT_CAP]).await;
     running(&rig).await;
     // A refresh at 10 minutes starts the 15 minutes again.
-    rig.advance(10 * 60_000, 15_000).await;
+    rig.advance_paced(10 * 60_000, 3_000, 25).await;
     rig.runner.set_client_presence("main", true);
-    rig.advance(14 * 60_000, 15_000).await;
+    rig.advance_paced(14 * 60_000, 3_000, 25).await;
     assert!(rig.runner.upload().client_active("main"), "24 minutes in");
     assert_eq!(rig.drive.rates(), vec![DEFAULT_CAP]);
-    rig.advance(61_000, 15_000).await;
+    rig.advance_paced(61_000, 3_000, 25).await;
     // Expired: not active any more, but the cap is still on for 60 s.
     assert!(!rig.runner.upload().client_active("main"), "25 minutes in");
     assert_eq!(rig.runner.upload_status("main").cap_bps, DEFAULT_CAP);
     assert_eq!(rig.drive.rates(), vec![DEFAULT_CAP]);
-    rig.advance(60_000, 15_000).await;
+    rig.advance_paced(60_000, 3_000, 25).await;
     rates_are(&rig, &[DEFAULT_CAP, 0]).await;
     gate.store(true, Ordering::SeqCst);
     assert!(rig.outcome(&h).await.result.is_ok());
@@ -295,7 +302,10 @@ async fn the_guard_timer_applies_to_a_set_upload_rate_that_is_never_answered() {
     running(&rig).await;
     // 31 minutes without a sign of life from the helper (it answers `Ping`, which is not one of
     // the signs of section 32): the request is stale and the Drive session is lost.
-    rig.advance_until_done(&h, 15_000, 140).await;
+    // Paced: the peers must answer a `Ping` within 45 s of the manual clock, which at 3 s a step is
+    // fifteen steps of real time; at 15 s a step it was three (75 ms), and a loaded host starved a
+    // peer thread for that long (`Silent` instead of `Guard`).
+    rig.advance_until_done_paced(&h, 3_000, 25, 700).await;
     let out = rig.outcome(&h).await;
     assert_eq!(
         out.result.as_ref().unwrap_err(),

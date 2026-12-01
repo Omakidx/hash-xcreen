@@ -63,6 +63,7 @@ pub mod drive_link;
 pub mod env;
 pub mod history;
 pub mod host;
+pub mod keys;
 pub mod link_io;
 pub mod progress;
 pub mod recovery;

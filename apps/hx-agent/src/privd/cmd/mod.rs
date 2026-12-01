@@ -19,6 +19,7 @@ pub mod limits;
 pub mod password;
 pub mod pepper_cmds;
 pub mod power;
+pub mod recovery;
 pub mod session;
 pub mod setup;
 pub mod snapshot;

@@ -64,8 +64,15 @@ pub struct Facts {
 enum Fail {
     Engine(EngineError),
     Worker(pb::WorkerError),
-    /// A failed `KEYS` job that had already added these keys (ipc.md §28).
-    Added(Box<Fail>, Vec<bytes::Bytes>),
+    /// A failed `KEYS` job that had already added and removed these keys (ipc.md §28).
+    Keys(Box<Fail>, KeyReport),
+}
+
+/// The keys a `KEYS` job added and removed so far.
+#[derive(Default)]
+struct KeyReport {
+    added: Vec<bytes::Bytes>,
+    removed: Vec<bytes::Bytes>,
 }
 
 impl From<EngineError> for Fail {
@@ -217,12 +224,14 @@ struct Ctx<'a> {
     sink: Arc<dyn ProgressSink>,
     secrets: &'a [(u8, Secret)],
     opts: &'a JobOptions,
+    /// The key file slot 0 is, when privd named it (`Job.repo_key_id`, ipc.md decision 55).
+    hint: Option<KeyId>,
 }
 
 impl Ctx<'_> {
     fn open(&self, key: &RepoKey, mode: OpenMode) -> Result<Engine, EngineError> {
         let backend: Arc<dyn WriteBackend> = Arc::clone(&self.backend) as Arc<dyn WriteBackend>;
-        Engine::open_with_backend(
+        Engine::open_with_backend_hinted(
             backend,
             key,
             &EngineOptions {
@@ -230,6 +239,7 @@ impl Ctx<'_> {
                 open_mode: mode,
             },
             Arc::clone(&self.sink),
+            self.hint.as_ref(),
         )
     }
 
@@ -266,6 +276,10 @@ pub fn run(
         sink,
         secrets: &secrets,
         opts,
+        hint: job
+            .repo_key_id
+            .as_ref()
+            .and_then(|b| KeyId::from_str(&hex(b)).ok()),
     };
     let outcome = catch_unwind(AssertUnwindSafe(|| execute(&ctx, &job)));
     let facts = Facts {
@@ -316,8 +330,9 @@ fn fail_result(facts: &Facts, fail: Fail) -> pb::JobResult {
             tracing::debug!(error = %e, "the job failed: detail");
             failed(w)
         }
-        Fail::Added(inner, key_ids) => pb::JobResult {
-            key_ids,
+        Fail::Keys(inner, report) => pb::JobResult {
+            added_key_ids: report.added,
+            removed_key_ids: report.removed,
             ..fail_result(facts, *inner)
         },
     }
@@ -581,32 +596,59 @@ fn check(ctx: &Ctx<'_>, spec: &pb::CheckSpec) -> Result<pb::JobResult, Fail> {
     }
 }
 
+fn bytes32(hex_id: &str) -> Result<bytes::Bytes, Fail> {
+    unhex32(hex_id)
+        .map(|b| bytes::Bytes::copy_from_slice(&b))
+        .ok_or(Fail::Worker(pb::WorkerError::Engine))
+}
+
+/// The most key ids `existing_key_ids` carries (`hx_ipc::repo::MAX_EXISTING_KEY_IDS`).
+const MAX_EXISTING: usize = repo::MAX_EXISTING_KEY_IDS;
+
 fn keys(ctx: &Ctx<'_>, spec: &pb::KeysSpec) -> Result<pb::JobResult, Fail> {
     let key0 = key(ctx.secrets, 0)?;
     let engine = ctx.open(&key0, OpenMode::OpenExisting)?;
-    let mut key_ids: Vec<bytes::Bytes> = Vec::new();
+    // The keys the repository has right after the open, before anything is added or removed: what a
+    // discovery reports and what an idempotent removal checks (ipc.md §28, decision 53).
+    let listed = ctx.list(FileType::Key, "listing the keys")?;
+    let mut result = success();
+    if spec.list_existing {
+        let opening = engine
+            .opening_key_id()?
+            .ok_or(Fail::Worker(pb::WorkerError::Engine))?
+            .to_string();
+        let mut others: Vec<&String> = listed.iter().filter(|k| **k != opening).collect();
+        others.sort_unstable();
+        result.existing_truncated = others.len() > MAX_EXISTING;
+        result.existing_key_ids = others
+            .into_iter()
+            .take(MAX_EXISTING)
+            .map(|k| bytes32(k))
+            .collect::<Result<_, _>>()?;
+        result.opening_key_id = bytes32(&opening)?;
+    }
+    let mut report = KeyReport::default();
     if spec.add {
         let new = key(ctx.secrets, 1)?;
         let id = engine.add_key(&new)?;
-        key_ids.push(
-            unhex32(id.as_str())
-                .ok_or(Fail::Worker(pb::WorkerError::Engine))?
-                .to_vec()
-                .into(),
-        );
+        report.added.push(bytes32(id.as_str())?);
     }
     // Add before remove: the key that opens the repository is never at risk. A failure from here on
-    // still reports the key that was added.
+    // still reports what was added and removed. An id the repository does not have counts as
+    // removed, so a retried job converges (ipc.md §28).
     for raw in &spec.remove_key_ids {
-        let removed = KeyId::from_str(&hex(raw)).and_then(|id| engine.remove_key(&id));
-        if let Err(e) = removed {
-            return Err(Fail::Added(Box::new(Fail::Engine(e)), key_ids));
+        let id = hex(raw);
+        if listed.contains(&id) {
+            let removed = KeyId::from_str(&id).and_then(|id| engine.remove_key(&id));
+            if let Err(e) = removed {
+                return Err(Fail::Keys(Box::new(Fail::Engine(e)), report));
+            }
         }
+        report.removed.push(raw.clone());
     }
-    Ok(pb::JobResult {
-        key_ids,
-        ..success()
-    })
+    result.added_key_ids = report.added;
+    result.removed_key_ids = report.removed;
+    Ok(result)
 }
 
 #[cfg(test)]

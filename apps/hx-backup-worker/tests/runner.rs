@@ -279,7 +279,9 @@ fn keys_add_a_key_then_remove_the_first() {
     // add a third key, opened with the recovery key (slot 0)
     let third = b"a third key for this repository, 7";
     let r = run_ok(keys_job(RECOVERY, Some(third), &[]), &env.store, &env.cfg());
-    assert_eq!(r.key_ids.len(), 1);
+    assert_eq!(r.added_key_ids.len(), 1);
+    assert!(r.removed_key_ids.is_empty());
+    assert!(r.key_ids.is_empty(), "key_ids is for INIT only");
     assert_eq!(env.store.lock().unwrap().count(T::Key), 3);
     // the new key opens the repository
     run_ok(
@@ -727,8 +729,154 @@ fn a_failed_keys_job_reports_the_key_it_had_added() {
         W::Engine,
     );
     let r = out.result.unwrap();
-    assert_eq!(r.key_ids.len(), 1, "the added key is reported");
+    assert_eq!(r.added_key_ids.len(), 1, "the added key is reported");
+    assert!(r.removed_key_ids.is_empty(), "nothing was removed");
     assert_eq!(env.store.lock().unwrap().count(T::Key), 3);
+}
+
+#[test]
+fn a_failed_keys_job_reports_what_it_had_removed_before_it_failed() {
+    let env = Env::new();
+    make_tree(&env.src());
+    let init = env.init();
+    let host_id = init.key_ids[0].to_vec();
+    let recovery_id = init.key_ids[1].to_vec();
+    // add a third key and remove the host key, then try to remove the key in use: the add and the
+    // first removal stay, the job fails and reports both.
+    let out = run_failing(
+        keys_job(
+            RECOVERY,
+            Some(b"a third key for this repository, 7"),
+            &[host_id.clone(), recovery_id],
+        ),
+        &env.store,
+        &env.cfg(),
+        W::Engine,
+    );
+    let r = out.result.unwrap();
+    assert_eq!(r.added_key_ids.len(), 1);
+    assert_eq!(r.removed_key_ids, vec![bytes::Bytes::from(host_id)]);
+    assert_eq!(env.store.lock().unwrap().count(T::Key), 2);
+}
+
+#[test]
+fn removing_a_key_the_repository_does_not_have_counts_as_removed() {
+    let env = Env::new();
+    make_tree(&env.src());
+    let init = env.init();
+    let host_id = init.key_ids[0].to_vec();
+    let gone = vec![0xEE; 32];
+    let r = run_ok(
+        keys_job(RECOVERY, None, &[gone.clone(), host_id.clone()]),
+        &env.store,
+        &env.cfg(),
+    );
+    assert_eq!(
+        r.removed_key_ids,
+        vec![
+            bytes::Bytes::from(gone.clone()),
+            bytes::Bytes::from(host_id.clone())
+        ]
+    );
+    assert_eq!(env.store.lock().unwrap().count(T::Key), 1);
+    // The same job again converges: both ids are gone and still count as removed.
+    let r = run_ok(
+        keys_job(RECOVERY, None, &[gone, host_id]),
+        &env.store,
+        &env.cfg(),
+    );
+    assert_eq!(r.removed_key_ids.len(), 2);
+    assert_eq!(env.store.lock().unwrap().count(T::Key), 1);
+}
+
+#[test]
+fn list_existing_reports_the_opening_key_and_the_others_found_before_the_add() {
+    let env = Env::new();
+    make_tree(&env.src());
+    let init = env.init();
+    let host_id = init.key_ids[0].to_vec();
+    let recovery_id = init.key_ids[1].to_vec();
+    // Opened with the host key and adding a third: the listing is taken before the add.
+    let third = b"a third key for this repository, 7";
+    let r = run_ok(
+        with_list_existing(keys_job(PASSWORD, Some(third), &[])),
+        &env.store,
+        &env.cfg(),
+    );
+    assert_eq!(r.opening_key_id.to_vec(), host_id);
+    assert_eq!(
+        r.existing_key_ids,
+        vec![bytes::Bytes::from(recovery_id.clone())]
+    );
+    assert!(!r.existing_truncated);
+    assert_eq!(r.added_key_ids.len(), 1);
+    assert_ne!(r.added_key_ids[0].to_vec(), recovery_id);
+    // Without the flag nothing of it is reported.
+    let r = run_ok(keys_job(PASSWORD, None, &[]), &env.store, &env.cfg());
+    assert!(r.opening_key_id.is_empty() && r.existing_key_ids.is_empty());
+}
+
+#[test]
+fn list_existing_cuts_the_others_at_16_and_says_so() {
+    let env = Env::new();
+    make_tree(&env.src());
+    let host_id = env.init().key_ids[0].to_vec();
+    // 2 keys exist; add 16 more one job at a time, so the last job sees 17 others. The hint keeps
+    // each open to one key derivation.
+    for n in 0..16 {
+        let pw = format!("another key for this repository, number {n:02}");
+        run_ok(
+            with_hint(keys_job(PASSWORD, Some(pw.as_bytes()), &[]), &host_id),
+            &env.store,
+            &env.cfg(),
+        );
+    }
+    assert_eq!(env.store.lock().unwrap().count(T::Key), 18);
+    let r = run_ok(
+        with_hint(with_list_existing(keys_job(PASSWORD, None, &[])), &host_id),
+        &env.store,
+        &env.cfg(),
+    );
+    assert_eq!(r.existing_key_ids.len(), 16, "cut at 16");
+    assert!(r.existing_truncated, "17 others were found");
+    let mut sorted = r.existing_key_ids.clone();
+    sorted.sort();
+    assert_eq!(sorted, r.existing_key_ids, "ascending");
+}
+
+#[test]
+fn a_key_hint_opens_with_that_key_alone_and_a_wrong_hint_is_a_wrong_password() {
+    let env = Env::new();
+    make_tree(&env.src());
+    let init = env.init();
+    let host_id = init.key_ids[0].to_vec();
+    let recovery_id = init.key_ids[1].to_vec();
+    run_ok(with_hint(snapshots_job(), &host_id), &env.store, &env.cfg());
+    // The hint names the other key: the password does not open it.
+    run_failing(
+        with_hint(snapshots_job(), &recovery_id),
+        &env.store,
+        &env.cfg(),
+        W::WrongPassword,
+    );
+    // A hint that names no key of the repository.
+    run_failing(
+        with_hint(snapshots_job(), &[0xAB; 32]),
+        &env.store,
+        &env.cfg(),
+        W::WrongPassword,
+    );
+    // The hint does not hide the keys from a KEYS job's own listing: a removal by id still works.
+    let r = run_ok(
+        with_hint(
+            keys_job(PASSWORD, None, std::slice::from_ref(&recovery_id)),
+            &host_id,
+        ),
+        &env.store,
+        &env.cfg(),
+    );
+    assert_eq!(r.removed_key_ids, vec![bytes::Bytes::from(recovery_id)]);
+    assert_eq!(env.store.lock().unwrap().count(T::Key), 1);
 }
 
 #[test]

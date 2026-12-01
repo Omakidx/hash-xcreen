@@ -47,6 +47,8 @@ mod verifier;
 pub mod wire;
 
 pub use args::{Cmd, Parsed};
+#[cfg(any(test, feature = "test-support"))]
+pub use commands::{RENAME_FAULT, ROLLBACK_FAULT};
 pub use error::{CliError, exit};
 pub use tty::{Prompter, TtyPrompter};
 
@@ -74,6 +76,9 @@ pub struct Config {
     pub expected_peer_uid: u32,
     /// Argon2id cost of the verifiers `pin set` and `desktop password` create.
     pub verifier_params: PinParams,
+    /// privd's state directory (`/var/lib/hx`): `backup recovery-key` reads `keys.json` there and
+    /// `--new-repository` moves the old records aside.
+    pub state_dir: PathBuf,
 }
 
 impl Config {
@@ -87,6 +92,7 @@ impl Config {
             journalctl: "/usr/bin/journalctl".into(),
             expected_peer_uid: 0,
             verifier_params: PinParams::DEFAULT,
+            state_dir: crate::privd::config::STATE_DIR.into(),
         }
     }
 }
@@ -208,6 +214,7 @@ fn command_name(c: &Cmd) -> &'static str {
         Cmd::Uninstall { .. } => "uninstall",
         Cmd::OwnerEnrol { .. } => "owner enrol",
         Cmd::BackupDriveToken { .. } => "backup drive-token",
+        Cmd::BackupRecoveryKey { .. } => "backup recovery-key",
         Cmd::Install(_) => "install",
         Cmd::PortRuleApply => "port-rule apply",
         Cmd::InternalEmptyDir { .. } => "__empty-dir",

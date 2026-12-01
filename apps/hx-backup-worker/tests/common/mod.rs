@@ -691,6 +691,7 @@ fn job(kind: pb::JobKind, spec: pb::job::Spec, slots: &[(u32, pb::SecretKind, us
             })
             .collect(),
         spec: Some(spec),
+        repo_key_id: None,
     }
 }
 
@@ -821,11 +822,27 @@ pub fn keys_job(open_with: &[u8], add: Option<&[u8]>, remove: &[Vec<u8>]) -> Job
             pb::job::Spec::Keys(pb::KeysSpec {
                 add: add.is_some(),
                 remove_key_ids: remove.iter().map(|i| Bytes::from(i.clone())).collect(),
+                list_existing: false,
             }),
             &slots,
         ),
         secrets,
     }
+}
+
+/// A `KEYS` job that also asks for `opening_key_id` and `existing_key_ids`.
+pub fn with_list_existing(mut j: JobSpec) -> JobSpec {
+    let Some(pb::job::Spec::Keys(k)) = &mut j.job.spec else {
+        panic!("not a KEYS job");
+    };
+    k.list_existing = true;
+    j
+}
+
+/// The job names the key file slot 0 is (`Job.repo_key_id`).
+pub fn with_hint(mut j: JobSpec, key_id: &[u8]) -> JobSpec {
+    j.job.repo_key_id = Some(Bytes::from(key_id.to_vec()));
+    j
 }
 
 pub fn with_password(mut j: JobSpec, pw: &[u8]) -> JobSpec {

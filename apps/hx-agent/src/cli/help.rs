@@ -95,6 +95,15 @@ const BLOCKS: &[(&str, &str)] = &[
                                   terminal: never an argument, a file or a pipe). It is sealed by
                                   the sealing unit and replaces the previous one; refused while a
                                   backup job is running.
+  backup recovery-key [--desktop main] [--remove <ids>] [--adopt-existing] [--new-repository]
+                                  Make a recovery key for the backups and show it on this
+                                  terminal only (never on standard output). Needs a terminal.
+                                  --remove: key ids (8 to 64 hex digits, comma-separated, up to
+                                  4) to remove; the keys are listed first. --adopt-existing: the
+                                  repository exists in Drive and the record is lost.
+                                  --new-repository: only if the repository is really gone (run
+                                  this command without it first); set the old records aside and
+                                  start a new one.
 ",
     ),
     (

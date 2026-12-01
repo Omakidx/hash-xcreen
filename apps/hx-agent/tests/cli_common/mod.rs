@@ -49,6 +49,8 @@ pub struct Scripted {
     secrets: VecDeque<Vec<u8>>,
     lines: VecDeque<String>,
     pub asked: Arc<Mutex<Vec<String>>>,
+    /// Everything shown with `show_secret` (the controlling terminal), when there is one.
+    pub shown: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 impl Scripted {
@@ -57,7 +59,15 @@ impl Scripted {
             secrets: secrets.iter().map(|s| s.to_vec()).collect(),
             lines: lines.iter().map(|s| (*s).to_owned()).collect(),
             asked: Arc::default(),
+            shown: None,
         }
+    }
+
+    /// A prompter with a terminal: what is shown on it is recorded in the returned log.
+    pub fn with_terminal(mut self) -> (Self, Arc<Mutex<Vec<String>>>) {
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        self.shown = Some(log.clone());
+        (self, log)
     }
 }
 
@@ -68,6 +78,20 @@ impl Prompter for Scripted {
             Some(s) if s.len() <= max => Ok(Zeroizing::new(s)),
             Some(_) => Err(CliError::Usage("too long".into())),
             None => Err(CliError::Declined("no terminal to ask on".into())),
+        }
+    }
+
+    fn has_terminal(&self) -> bool {
+        self.shown.is_some()
+    }
+
+    fn show_secret(&mut self, text: &str) -> Result<(), CliError> {
+        match &self.shown {
+            Some(log) => {
+                log.lock().unwrap().push(text.to_owned());
+                Ok(())
+            }
+            None => Err(CliError::Declined("no terminal to show it on".into())),
         }
     }
 
@@ -142,6 +166,44 @@ pub async fn cli_as(
     }
 }
 
+/// Like [`cli`], with a controlling terminal: what the CLI shows on it (and only that) comes back
+/// next to the run.
+pub async fn cli_tty(cfg: &Config, args: &[&str], lines: &[&str]) -> (Run, Vec<String>) {
+    let cfg = cfg.clone();
+    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let (mut prompt, shown) = Scripted::new(&[], lines).with_terminal();
+    let asked = prompt.asked.clone();
+    let join = tokio::task::spawn_blocking(move || {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = {
+            let mut env = Env {
+                config: cfg,
+                euid: 0,
+                out: &mut out,
+                err: &mut err,
+                prompt: &mut prompt,
+                stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                now: hx_agent::cli::system_now,
+                json: false,
+            };
+            hx_agent::cli::run(&args, &mut env)
+        };
+        (code, out, err)
+    });
+    let (code, out, err) = join.await.expect("the CLI thread panicked");
+    let asked = asked.lock().unwrap().clone();
+    let shown = shown.lock().unwrap().clone();
+    (
+        Run {
+            code,
+            stdout: String::from_utf8_lossy(&out).into_owned(),
+            stderr: String::from_utf8_lossy(&err).into_owned(),
+            asked,
+        },
+        shown,
+    )
+}
+
 /// A `Config` whose sockets do not exist (for tests that must not reach a daemon).
 pub fn unreachable_config(dir: &Path) -> Config {
     Config {
@@ -152,6 +214,7 @@ pub fn unreachable_config(dir: &Path) -> Config {
         journalctl: dir.join("no-journalctl"),
         expected_peer_uid: my_uid(),
         verifier_params: CHEAP,
+        state_dir: dir.join("state"),
     }
 }
 
@@ -584,6 +647,7 @@ impl World {
             journalctl,
             expected_peer_uid: my_uid(),
             verifier_params: CHEAP,
+            state_dir: dir.path().join("state"),
         };
         Self {
             gw,

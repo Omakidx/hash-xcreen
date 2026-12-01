@@ -28,6 +28,7 @@
 
 mod delete;
 mod integrity;
+mod keyhint;
 pub mod link;
 mod progress;
 mod scan;
@@ -616,11 +617,37 @@ impl Engine {
         options: &EngineOptions,
         sink: Arc<dyn ProgressSink>,
     ) -> Result<Self, EngineError> {
+        Self::open_hinted(backends, key, options, sink, None)
+    }
+
+    /// [`Engine::open`] with the id of the key file `key` is: only that key file is tried, so the
+    /// open derives the key once and not once per key file of the repository. A `hint` that names
+    /// no key file of the repository fails like a wrong password
+    /// ([`EngineError::WrongKey`]).
+    ///
+    /// # Errors
+    /// As [`Engine::open`].
+    pub fn open_hinted(
+        backends: &RepositoryBackends,
+        key: &RepoKey,
+        options: &EngineOptions,
+        sink: Arc<dyn ProgressSink>,
+        hint: Option<&KeyId>,
+    ) -> Result<Self, EngineError> {
         let shared = Shared::new(sink);
         shared.set_phase(Phase::OpenRepository);
         // No local cache, ever: the worker is sandboxed and must not create directories.
         let ropts = RepositoryOptions::default().no_cache(true);
-        let guard = Arc::new(IndexGuard::new(backends.repository()));
+        let base = match hint {
+            Some(h) => Arc::new(keyhint::KeyHint::new(
+                backends.repository(),
+                h.as_str()
+                    .parse::<rustic_core::Id>()
+                    .map_err(rustic("reading the key id"))?,
+            )) as Arc<dyn WriteBackend>,
+            None => backends.repository(),
+        };
+        let guard = Arc::new(IndexGuard::new(base));
         let guarded = RepositoryBackends::new(guard.clone(), backends.repo_hot());
         let repo = Repository::new_with_progress(&ropts, &guarded, Bars(Arc::clone(&shared)))
             .map_err(rustic("opening the repository"))?;
@@ -694,6 +721,39 @@ impl Engine {
         sink: Arc<dyn ProgressSink>,
     ) -> Result<Self, EngineError> {
         Self::open(&RepositoryBackends::new(backend, None), key, options, sink)
+    }
+
+    /// [`Engine::open_with_backend`] with a key hint ([`Engine::open_hinted`]).
+    ///
+    /// # Errors
+    /// As [`Engine::open`].
+    pub fn open_with_backend_hinted(
+        backend: Arc<dyn WriteBackend>,
+        key: &RepoKey,
+        options: &EngineOptions,
+        sink: Arc<dyn ProgressSink>,
+        hint: Option<&KeyId>,
+    ) -> Result<Self, EngineError> {
+        Self::open_hinted(
+            &RepositoryBackends::new(backend, None),
+            key,
+            options,
+            sink,
+            hint,
+        )
+    }
+
+    /// The id of the key file that opened the repository (`None` when it was opened with the
+    /// master key itself).
+    ///
+    /// # Errors
+    /// [`EngineError::Closed`].
+    pub fn opening_key_id(&self) -> Result<Option<KeyId>, EngineError> {
+        self.repo()?
+            .key_id()
+            .as_ref()
+            .map(|id| hex_id(*id).and_then(|s| s.to_string().parse()))
+            .transpose()
     }
 
     /// The zstd level the repository was configured with (`None`: not compressed).

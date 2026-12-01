@@ -201,3 +201,21 @@ fn n3_termination_signals_are_blocked_while_the_prompt_has_echo_off_and_released
     r.unwrap();
     assert_eq!(after & 0x8_400F, 0, "the block is lifted again: {after:#x}");
 }
+
+#[test]
+fn a_secret_is_shown_on_the_terminal_device_only_and_a_missing_terminal_is_reported() {
+    let mut p = pty();
+    let path = p.path.clone();
+    let mut t = TtyPrompter::at(path);
+    assert!(t.has_terminal());
+    t.show_secret("XXXXX-YYYYY\n").unwrap();
+    let got = p.read_until("YYYYY");
+    assert!(got.contains("XXXXX-YYYYY"), "{got:?}");
+    // No terminal: it says so, and shows nothing anywhere else.
+    let mut none = TtyPrompter::at("/nonexistent/hx-tty");
+    assert!(!none.has_terminal());
+    assert_eq!(
+        none.show_secret("secret").unwrap_err().exit_code(),
+        exit::DECLINED
+    );
+}

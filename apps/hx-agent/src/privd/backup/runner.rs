@@ -32,6 +32,7 @@ use super::creds::{
 use super::drive_link::{self, OpenParams};
 use super::history::{History, HistoryEntry};
 use super::host::{BackupHost, HelperPlan, HostKind};
+use super::keys::{KeysRecord, KeysStore};
 use super::progress::{JobProgress, cleanup_index};
 use super::recovery::{Recovery, RecoveryReport, check_run_dir};
 use super::relay::{QuotaReply, Reporter, RunEnd, Session};
@@ -63,6 +64,26 @@ pub enum RepoPassword {
     Provided(Zeroizing<Vec<u8>>),
 }
 
+/// What a job's completion hook sees (W5c-4, ipc.md decision 54).
+pub struct Finish<'a> {
+    /// The kind of the job.
+    pub kind: JobKind,
+    /// The desktop.
+    pub desktop: &'a str,
+    /// The job id, 32 hex digits.
+    pub job_id: &'a str,
+    /// privd's verdict: the worker's accepted success, or why the job failed.
+    pub result: Result<&'a pb::JobResult, &'a Failure>,
+    /// The worker's own `JobResult` as the link accepted it, also when privd classified the job
+    /// as failed: a failed `KEYS` job reports the keys it had added and removed.
+    pub worker: Option<&'a pb::JobResult>,
+}
+
+/// Runs inside the job's slot, after the job is classified and before cleanup and the release of
+/// the slot (so a second job cannot start between the end of this one and the update of what the
+/// hook records). `Some(failure)` turns a success into that failure.
+pub type FinishHook = Box<dyn FnOnce(&Finish<'_>) -> Option<Failure> + Send>;
+
 /// What the caller asks the runner to do.
 pub struct JobRequest {
     /// The desktop whose repository the job works on.
@@ -84,6 +105,21 @@ pub struct JobRequest {
     /// refused (`UnknownSnapshot`), and a fresh target must fit in the pool. `RestoreStart` sets
     /// it; the restore onto a new server (2C), which has no record yet, will not.
     pub require_recorded_snapshot: bool,
+    /// Refuse the job unless `keys.json` records a delivered recovery key and no missing
+    /// repository (ipc.md section 6.14, "The precheck"): `BackupRun`, `VerifyBackup`,
+    /// `PruneBackups` and `RestoreStart` set it. Only the `INIT` and `KEYS` jobs of
+    /// `GenerateRecoveryKey` do not.
+    pub recovery_gate: bool,
+    /// Name the host key's id (from `keys.json`) in the `Job` as `repo_key_id` when slot 0 is the
+    /// host key (decision 55). Not for `INIT`, which has no key yet, nor for an adoption.
+    pub key_hint: bool,
+    /// Runs when the job has ended, inside the slot ([`FinishHook`]).
+    pub on_finish: Option<FinishHook>,
+    /// `GenerateRecoveryKey` only: the `keys.json` the request was planned from (`None` for a
+    /// request that does not depend on it). Admission re-reads the record under the slot and
+    /// refuses with [`StartError::RecordChanged`] when it is not the same, so that `INIT`,
+    /// `KEYS` and adoption are decided from the record the job really runs on (decision 65).
+    pub keys_assumed: Option<Option<KeysRecord>>,
 }
 
 /// Why a job was not admitted. Nothing was created.
@@ -130,6 +166,16 @@ pub enum StartError {
     /// The backup key cannot be used.
     #[error(transparent)]
     BackupKey(#[from] CredError),
+    /// `keys.json` changed between the request's planning and its admission: plan again.
+    #[error("the record of keys changed")]
+    RecordChanged,
+    /// No recovery key has been delivered for the desktop (`keys.json` is absent or no live key
+    /// was read): `BACKUP_NOT_CONFIGURED`.
+    #[error("no recovery key has been delivered")]
+    NoRecoveryKey,
+    /// `keys.json` says that the repository is gone: `NO_REPOSITORY`.
+    #[error("the repository is missing")]
+    NoRepository,
     /// The spec or the secrets are not valid (the rule's name).
     #[error("invalid job: {0}")]
     Invalid(String),
@@ -267,6 +313,8 @@ struct Inner<H: BackupHost, E: BackupEnv> {
     upload: Arc<UploadPolicy>,
     /// The last quota privd read for each desktop's `BACKUP` check (in memory; `BackupStatus`).
     quotas: Mutex<HashMap<String, QuotaInfo>>,
+    /// `keys.json` of every desktop and the in-memory facts about it (W5c-4).
+    keys: KeysStore,
 }
 
 /// The runner. Cloning shares it.
@@ -342,6 +390,8 @@ pub enum CancelOutcome {
         /// Its kind.
         kind: JobKind,
     },
+    /// The active job is a key job and the caller may not cancel one.
+    KeyJob,
     /// A job id was given and the active job has another.
     Mismatch,
     /// The active job is already cleaning up or finished: nothing to cancel.
@@ -452,6 +502,8 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         mono: Arc<dyn super::clock::Monotonic>,
     ) -> Self {
         let dirs = BackupDirs::new(&cfg.state_dir);
+        let dirs_for_keys = dirs.clone();
+        let mono_for_keys = mono.clone();
         let upload = Arc::new(UploadPolicy::load(dirs.clone(), mono.clone(), env.as_ref()));
         // A leftover `.old` means a replacement happened and no OpenRepo has proven it since:
         // privd may have crashed between the write and the stop of the helper.
@@ -477,8 +529,14 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
                 recovery_run: tokio::sync::Mutex::new(()),
                 upload,
                 quotas: Mutex::new(HashMap::new()),
+                keys: KeysStore::new(dirs_for_keys, mono_for_keys),
             }),
         }
+    }
+
+    /// `keys.json` of the desktops (ipc.md section 2.3).
+    pub fn keys(&self) -> &KeysStore {
+        &self.inner.keys
     }
 
     /// The last Drive quota the `BACKUP` check of `desktop` read, with the estimate it used.
@@ -828,8 +886,23 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
     /// Cancels the active job of `desktop`, of any kind, when it is `job` (32 hex digits) or
     /// when no id is given (ipc.md section 6.14). Returns at once.
     pub fn cancel_job(&self, desktop: &str, job: Option<&str>) -> CancelOutcome {
+        self.cancel_job_as(desktop, job, true)
+    }
+
+    /// [`JobRunner::cancel_job`] for a caller that may not cancel a key job (`INIT`, `KEYS`:
+    /// Gateway, ipc.md 6.14, decision 47). The kind is checked under the one lock that finds the
+    /// active job, so a key job cannot start between the check and the cancel.
+    pub fn cancel_job_as(
+        &self,
+        desktop: &str,
+        job: Option<&str>,
+        may_cancel_key_jobs: bool,
+    ) -> CancelOutcome {
         match lock(&self.inner.active).get(desktop) {
             None => CancelOutcome::NoJob,
+            Some(a) if !may_cancel_key_jobs && matches!(a.kind, JobKind::Init | JobKind::Keys) => {
+                CancelOutcome::KeyJob
+            }
             Some(a) if job.is_some_and(|j| j != a.job_id) => CancelOutcome::Mismatch,
             Some(a)
                 if {
@@ -1195,6 +1268,22 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
         {
             return Err(StartError::BackupKey(CredError::Missing));
         }
+        // The recovery key before the token, too (ipc.md section 6.14, "The precheck"): no backup is
+        // ever taken into a repository whose recovery key has not been issued and read, and a
+        // repository that is gone is not found again by a job.
+        if let Some(assumed) = &req.keys_assumed
+            && i.keys.load(&desktop).map_err(rec_err)? != *assumed
+        {
+            return Err(StartError::RecordChanged);
+        }
+        if req.recovery_gate {
+            match i.keys.load(&desktop).map_err(rec_err)? {
+                None => return Err(StartError::NoRecoveryKey),
+                Some(k) if k.repository_missing => return Err(StartError::NoRepository),
+                Some(k) if !k.has_delivered() => return Err(StartError::NoRecoveryKey),
+                Some(_) => {}
+            }
+        }
         if !drive_token_present(&i.cfg.drive_cred) {
             i.env.set_flag(None, Flag::DriveReconnect, true);
             i.env
@@ -1237,6 +1326,16 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
             }
             _ => None,
         };
+        // The key hint (decision 55): the host key's id, when slot 0 is the host key.
+        let repo_key_id =
+            if req.key_hint && matches!(req.repo_password, RepoPassword::HostBackupKey) {
+                i.keys
+                    .load(&desktop)
+                    .map_err(rec_err)?
+                    .and_then(|k| k.host_key())
+            } else {
+                None
+            };
         // The secrets, read now and moved into the job.
         let slot0 = match std::mem::replace(&mut req.repo_password, RepoPassword::HostBackupKey) {
             RepoPassword::HostBackupKey => {
@@ -1387,6 +1486,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
                 agent_version: &i.cfg.agent_version,
                 slot0_len: slot0.len(),
                 slot1_len: new_key.as_ref().map(|k| k.len()),
+                repo_key_id,
             },
         )
         .map_err(|e| match e {
@@ -1496,6 +1596,7 @@ impl<H: BackupHost, E: BackupEnv> JobRunner<H, E> {
             generation,
             disk_used: facts.as_ref().and_then(|f| f.disk_used_bytes),
             root_size: facts.as_ref().and_then(|f| f.root_size_bytes()),
+            on_finish: req.on_finish.take(),
         };
         let handle = JobHandle {
             job_id: job.hex(),
@@ -1565,6 +1666,8 @@ struct JobTask<H: BackupHost, E: BackupEnv> {
     disk_used: Option<u64>,
     /// The root disk size of the desktop's configuration, when it has one.
     root_size: Option<u64>,
+    /// The completion hook of the caller (W5c-4).
+    on_finish: Option<FinishHook>,
 }
 
 /// What the task made, so that cleanup knows what to remove.
@@ -1642,6 +1745,7 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
             generation,
             disk_used,
             root_size,
+            on_finish,
         } = self;
         let kind = spec.kind();
         let job_hex = job.hex();
@@ -1857,6 +1961,7 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
             .and_then(|e| e.forced.as_ref().map(|f| f.name()));
         let first_err = end.as_ref().and_then(|e| e.first_err);
         let permission_answers = end.as_ref().map_or(0, |e| e.permission_answers);
+        let worker_result = end.as_ref().and_then(|e| e.result.clone());
         let mut result = classify(setup, end);
 
         if result.is_ok()
@@ -1877,6 +1982,31 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
                     "backup job {job_hex}: the manifest of the plan is not valid"
                 ));
                 result = Err(Failure::WorkerFailed(WorkerError::Engine));
+            }
+        }
+
+        // A repository that is not there (decision 56) and one that was found.
+        match &result {
+            Err(Failure::WorkerFailed(WorkerError::NoRepository)) if kind != JobKind::Init => {
+                note_no_repository(&i, &desktop, &job_hex);
+            }
+            // A job that found the repository, an `INIT` that made one included.
+            Ok(_) => i.keys.clear_suspect(&desktop),
+            _ => {}
+        }
+        // The caller's completion hook, inside the slot (decision 54).
+        if let Some(hook) = on_finish {
+            let verdict = Finish {
+                kind,
+                desktop: &desktop,
+                job_id: &job_hex,
+                result: result.as_ref(),
+                worker: worker_result.as_ref(),
+            };
+            if let Some(f) = hook(&verdict)
+                && result.is_ok()
+            {
+                result = Err(f);
             }
         }
 
@@ -2005,6 +2135,36 @@ impl<H: BackupHost, E: BackupEnv> JobTask<H, E> {
         drop(guard);
         drop(reserved);
         outcome
+    }
+}
+
+/// The first report of a job that the repository is not there is remembered; the report of a later
+/// job sets `repository_missing` in `keys.json` (ipc.md decision 56).
+fn note_no_repository<H: BackupHost, E: BackupEnv>(i: &Inner<H, E>, desktop: &str, job_hex: &str) {
+    let Ok(Some(rec)) = i.keys.load(desktop) else {
+        return;
+    };
+    if rec.repository_missing {
+        return;
+    }
+    if !i.keys.note_no_repository(desktop) {
+        i.env.audit(&format!(
+            "backup job {job_hex}: the repository was not found (repository not found or config absent); one more report sets it missing"
+        ));
+        return;
+    }
+    i.keys.clear_suspect(desktop);
+    match i.keys.update(desktop, |r| {
+        if let Some(r) = r {
+            r.repository_missing = true;
+        }
+    }) {
+        Ok(()) => i.env.audit(&format!(
+            "backup job {job_hex}: the repository is missing (repository not found or config absent); job commands answer NO_REPOSITORY until an Administrator runs hx-agent backup recovery-key (use --new-repository only if the repository is really gone)"
+        )),
+        Err(e) => i.env.audit(&format!(
+            "backup job {job_hex}: cannot record that the repository is missing: {e}"
+        )),
     }
 }
 

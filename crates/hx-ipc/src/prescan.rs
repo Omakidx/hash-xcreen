@@ -212,7 +212,7 @@ pub(crate) fn check_repo_direction(
 ///   `manifest`(1).`container_config`(5), `forget_prune`(15).`forget`(1), `keys`(17).
 ///   `remove_key_ids`(2);
 /// * `response`(5): `list_page`(2).`entries`(1), each at least an id (34 bytes);
-/// * `result`(7): `key_ids`(9), `snapshots`(11), each at least an id and a digest (68 bytes)
+/// * `result`(7): `key_ids`(9), `added_key_ids`(13), `removed_key_ids`(14), `existing_key_ids`(16), `snapshots`(11), each at least an id and a digest (68 bytes)
 ///   and at most 4 `tags`(3).
 ///
 /// The minimum entry sizes keep the element count of a body of near-empty elements well under the
@@ -220,8 +220,8 @@ pub(crate) fn check_repo_direction(
 #[cfg(feature = "repo")]
 pub(crate) fn check_repo_frame(frame_body: &[u8]) -> Result<(), FrameError> {
     use crate::repo::{
-        MAX_CONFIG_ENTRIES, MAX_EXCLUDES, MAX_FORGET, MAX_KEY_IDS, MAX_LIST_PAGE_ENTRIES,
-        MAX_REMOVE_KEY_IDS, MAX_SECRET_SLOTS, MAX_SNAPSHOTS, MAX_TAGS,
+        MAX_CONFIG_ENTRIES, MAX_EXCLUDES, MAX_EXISTING_KEY_IDS, MAX_FORGET, MAX_KEY_IDS,
+        MAX_LIST_PAGE_ENTRIES, MAX_REMOVE_KEY_IDS, MAX_SECRET_SLOTS, MAX_SNAPSHOTS, MAX_TAGS,
     };
     // An id is `tag, length, 32 bytes`.
     const MIN_LIST_ENTRY: usize = 34;
@@ -284,10 +284,23 @@ pub(crate) fn check_repo_frame(frame_body: &[u8]) -> Result<(), FrameError> {
     })?;
 
     let (mut key_ids, mut snapshots) = (0usize, 0usize);
+    let (mut added, mut removed, mut existing) = (0usize, 0usize, 0usize);
     each_sub(frame_body, 7, |result| {
         key_ids = key_ids.saturating_add(count(result, 9, false)?);
         if key_ids > MAX_KEY_IDS {
             return Err(too_many("result.key_ids: too many"));
+        }
+        added = added.saturating_add(count(result, 13, false)?);
+        if added > MAX_KEY_IDS {
+            return Err(too_many("result.added_key_ids: too many"));
+        }
+        removed = removed.saturating_add(count(result, 14, false)?);
+        if removed > MAX_REMOVE_KEY_IDS {
+            return Err(too_many("result.removed_key_ids: too many"));
+        }
+        existing = existing.saturating_add(count(result, 16, false)?);
+        if existing > MAX_EXISTING_KEY_IDS {
+            return Err(too_many("result.existing_key_ids: too many"));
         }
         snapshots = snapshots.saturating_add(count(result, 11, false)?);
         if snapshots > MAX_SNAPSHOTS {

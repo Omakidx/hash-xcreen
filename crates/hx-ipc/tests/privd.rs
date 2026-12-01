@@ -369,15 +369,8 @@ fn command_classes_follow_section_5_1() {
         .collect();
     assert_eq!(
         reserved,
-        BTreeSet::from([
-            "UpgradeIncus",
-            "SetBackupSchedule",
-            "RestoreConfirm",
-            "GenerateRecoveryKey",
-            "GetRecoveryKeyBox",
-            "ConfirmRecoveryKey",
-        ]),
-        "BeginSecretUpload and SetBackupCredentials left the list in W5c-3; the recovery-key commands (W5c-4), SetBackupSchedule, RestoreConfirm and UpgradeIncus stay reserved"
+        BTreeSet::from(["UpgradeIncus", "SetBackupSchedule", "RestoreConfirm",]),
+        "the W5c commands left the list (W5c-3: BeginSecretUpload and SetBackupCredentials; W5c-4: the recovery-key commands); SetBackupSchedule, RestoreConfirm and UpgradeIncus stay reserved"
     );
     assert_eq!(
         command_info(&every_command()[6]).max_deadline_ms,
@@ -746,10 +739,10 @@ fn confirm_recovery_key_takes_one_sealed_recovery_ack_and_nothing_else_does() {
         ..Default::default()
     });
     assert!(with(cd, vec![ack()]).is_err());
-    // Class A, both roles, reserved until W5c-4; 10 s.
+    // Class A, both roles, implemented since W5c-4; 10 s.
     let info = command_info(&confirm(16, 32));
     assert_eq!(info.class, CommandClass::A);
-    assert!(info.reserved);
+    assert!(!info.reserved);
     assert_eq!(info.max_deadline_ms, Some(10_000));
     assert!(privd::gateway_denied(&request(1, confirm(16, 32)), pb::Phase::Ready).is_none());
 }
@@ -1093,6 +1086,7 @@ fn full_status() -> pb::BackupStatusResult {
         watch_ended_by_time: false,
         last_verified_unix: 1_800_000_100,
         last_verified_read_data_percent: 5,
+        recovery_unconfirmed: true,
     }
 }
 

@@ -31,6 +31,7 @@ pub mod fuzz;
 pub mod keys;
 pub mod pairing;
 pub mod pin;
+pub mod recovery_key;
 pub mod registry;
 pub mod reinstate_client;
 pub mod sealed;

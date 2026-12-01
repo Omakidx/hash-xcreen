@@ -105,6 +105,16 @@ pub enum Cmd {
     /// `backup drive-token [--desktop <id>]`: the Drive refresh token at a hidden prompt, sent as
     /// the plain `DRIVE_TOKEN` of `SetBackupCredentials` (ipc.md 5.2, 6.14).
     BackupDriveToken { id: String },
+    /// `backup recovery-key [--desktop <id>] [--remove <ids>] [--adopt-existing]
+    /// [--new-repository]`: `GenerateRecoveryKey` with a throwaway recipient key, the key shown on
+    /// the terminal only (ipc.md 6.14, decisions 42 and 58).
+    BackupRecoveryKey {
+        id: String,
+        /// Key ids to remove: 8 to 64 lower-case hexadecimal digits each, at most 4.
+        remove: Vec<String>,
+        adopt: bool,
+        new_repository: bool,
+    },
     /// `install` (the installer engine, `crate::install`).
     Install(Box<InstallArgs>),
     /// `port-rule apply`: re-applies the nftables accept rule (run by `hx-agent-port.service`).
@@ -304,6 +314,32 @@ fn desktop_id(o: &Opts) -> Result<String, CliError> {
     } else {
         Err(usage("--desktop must match ^[a-z][a-z0-9]{0,11}$"))
     }
+}
+
+/// `--remove`: one to four key ids separated by commas, each 8 to 64 hexadecimal digits (a prefix
+/// is enough), no duplicates. Returned in lower case. The text is not echoed on a failure.
+fn parse_key_ids(list: &str) -> Result<Vec<String>, CliError> {
+    let bad = || {
+        usage(
+            "--remove takes one to four key ids separated by commas, each 8 to 64 hexadecimal digits",
+        )
+    };
+    let ids: Vec<String> = list.split(',').map(str::to_ascii_lowercase).collect();
+    if ids.is_empty()
+        || ids.len() > hx_ipc::privd::MAX_REMOVE_KEY_IDS
+        || ids
+            .iter()
+            .any(|i| !(8..=64).contains(&i.len()) || !i.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(bad());
+    }
+    let mut seen = ids.clone();
+    seen.sort_unstable();
+    seen.dedup();
+    if seen.len() != ids.len() {
+        return Err(usage("--remove names the same key twice"));
+    }
+    Ok(ids)
 }
 
 /// 64 hexadecimal digits (either case) as 32 bytes. The text is not echoed on a failure.
@@ -680,7 +716,35 @@ fn parse_cmd(args: &[String], help: bool) -> Result<Cmd, CliError> {
             })
         }
         "backup" => {
-            let (_, r) = group(&["drive-token"])?;
+            let (sub, r) = group(&["drive-token", "recovery-key"])?;
+            if sub == "recovery-key" {
+                let o = opts(
+                    &r,
+                    &["--adopt-existing", "--new-repository"],
+                    &["--desktop", "--remove"],
+                )?;
+                o.positionals(0, "")?;
+                let remove = match o.value("--remove") {
+                    None => Vec::new(),
+                    Some(list) => parse_key_ids(list)?,
+                };
+                let (adopt, new_repository) =
+                    (o.flag("--adopt-existing"), o.flag("--new-repository"));
+                if new_repository && (adopt || !remove.is_empty()) {
+                    return Err(usage(
+                        "--new-repository starts a new repository and cannot be combined with --adopt-existing or --remove",
+                    ));
+                }
+                if adopt && !remove.is_empty() {
+                    return Err(usage("--adopt-existing cannot be combined with --remove"));
+                }
+                return Ok(Cmd::BackupRecoveryKey {
+                    id: desktop_id(&o)?,
+                    remove,
+                    adopt,
+                    new_repository,
+                });
+            }
             // A token is never an argument, a file, an environment variable or a pipe: it is read
             // at a hidden prompt on the terminal (decision 49). Say so instead of "unknown option".
             if r.iter().any(|a| {

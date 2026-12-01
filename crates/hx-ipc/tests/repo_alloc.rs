@@ -168,6 +168,9 @@ fn worst_case_bodies_are_refused_without_amplification_and_secrets_are_not_copie
     refused(&nested(&[5, 2, 1], 65_000), d, "list_page.entries (drive)");
     refused(&nested(&[7, 9], 65_000), p, "result.key_ids");
     refused(&nested(&[7, 11], 65_000), p, "result.snapshots");
+    refused(&nested(&[7, 13], 65_000), p, "result.added_key_ids");
+    refused(&nested(&[7, 14], 65_000), p, "result.removed_key_ids");
+    refused(&nested(&[7, 16], 65_000), p, "result.existing_key_ids");
 
     // The same elements split over many occurrences of the enclosing message: protobuf merges
     // them, so the limit must hold over the sum and not per occurrence.

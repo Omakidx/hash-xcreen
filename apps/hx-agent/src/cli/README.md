@@ -35,6 +35,7 @@ update check | apply [<version>] [--yes] | rollback [--yes]
 uninstall [--keep-desktop | --destroy-desktop] [--yes]
 owner enrol <public-key> [--replace]
 backup drive-token [--desktop main]
+backup recovery-key [--desktop main] [--remove <ids>] [--adopt-existing] [--new-repository]
 install --interactive | --pair | --ssh | --token <t> --token-on-command-line  [options]      (see "install" below)
 port-rule apply
 help [command]    --help    --version
@@ -69,6 +70,7 @@ placed in a writable directory never receives a token, a verifier or a command.
 | `pin reset-lockout` | privd `ResetLockout`. Asks for a typed `yes` unless `--yes`. |
 | `setup begin` / `extend` / `finish` | privd `BeginSetup` / `ExtendSetup` / `FinishSetup`, then gatewayd `SetupWindow` (open / extend / close), so that both agree. If gatewayd cannot be updated the command fails and says privd already changed. Afterwards gatewayd `Status` is read once, best effort, to show the setup binding and job (see below); if that read fails the line is left out and the command still succeeds. |
 | `owner enrol <key> [--replace]` | privd `EnrolOwnerKey` (Admin). `<key>` is 64 hexadecimal digits, an X25519 **public** key, so it may be an argument. Prints the key id (8 hex digits: the first 4 bytes of SHA-256 of the key) to compare with the id the app shows. Without `--replace`, an existing owner-key file, valid or not, is refused. The file privd writes is the type byte `0x01` and the key (ipc.md 6.13, decision 48). |
+| `backup recovery-key [--desktop main] [--remove <ids>] [--adopt-existing] [--new-repository]` | privd `GenerateRecoveryKey` with a throwaway X25519 recipient key (ipc.md 6.14, decisions 42 and 58). The CLI needs a controlling terminal (exit 8 before anything is generated), waits for the key job, fetches the box (`GetRecoveryKeyBox`, which records an Admin read), opens it with the throwaway key and privd's recipient key and shows the key **on `/dev/tty` only**, never on standard output or error, in an argument, the environment, a file or `--json` (which carries the ids). `--remove` takes one to four key ids (8 to 64 hex digits each, comma-separated) after the CLI has listed every live key with `issued_unix`, `box_read_by` and `confirmed` from `keys.json`; privd refuses a removal that would leave no key the owner confirmed or this CLI printed. `--adopt-existing` is for a repository that exists in Drive while privd has no record. `--new-repository` is the remedy for `NO_REPOSITORY`: with no job running and a typed `yes` it moves `keys.json`, `completed.json`, `history.json` and `resume.json` to `*.old` (never over an existing `*.old`) and makes a new repository and key. Exit 4 for a refusal (`OWNER_KEY_NOT_ENROLLED` does not apply: the throwaway key replaces the owner key), 5 for an id that matches no key or more than one. |
 | `backup drive-token [--desktop main]` | privd `SetBackupCredentials` with the plain `DRIVE_TOKEN` secret frame (the Admin exception, ipc.md 5.2). The token is read once at a hidden prompt on `/dev/tty` (it is pasted, so there is no second entry), checked (16 to 1024 characters of `A-Z a-z 0-9 . _ ~ / + = -`) before anything is sent, and never shown. There is **no** `--token`, `--stdin` or file form: stdin, argv and the environment carry no secret (decision 49); the unattended path is the installer's stdin record 5 (ipc.md 5.4). Refused with `RESOURCE_EXHAUSTED` (`JOB_RUNNING`, exit 4) while a backup job runs: try again when it ends. Without a terminal: exit 8. The sealing unit must be installed (`FAILED_PRECONDITION`, `BACKUP_NOT_CONFIGURED` otherwise; run `sudo hx-agent install` again). |
 | `desktop start` / `stop` / `restart` | privd `StartDesktop` / `StopDesktop` / `RestartDesktop` |
 | `desktop limits` | privd `GetDesktop`; with a value, `SetLimits` (the fields not given keep their current value). Says when a restart is needed. |
@@ -299,6 +301,6 @@ Times are Unix seconds with the suffix `_unix_s`.
 
 * **Offline registry edits** when gatewayd is down (ipc.md section 9 says `hx-agent devices` *may*
   do them, as the gatewayd uid after `setresuid`): `devices` needs gatewayd running.
-* The Phase 2 backup commands other than `backup drive-token`: `backup recovery-key` arrives with
-  W5c-4.
+* The Phase 2 backup commands other than `backup drive-token` and `backup recovery-key` (the
+  schedule and restore commands arrive with 2B and 2C).
 * `UpgradeIncus` (reserved, `UNIMPLEMENTED` in privd).

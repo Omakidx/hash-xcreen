@@ -54,6 +54,9 @@ pub enum JobSpec {
         add: bool,
         /// Key ids to remove (at most 4).
         remove_key_ids: Vec<[u8; 32]>,
+        /// Also report the opening key and the others found (`GenerateRecoveryKey` always does,
+        /// ipc.md section 28).
+        list_existing: bool,
     },
 }
 
@@ -213,6 +216,9 @@ pub struct BuildCtx<'a> {
     pub slot0_len: usize,
     /// Length of the secret of slot 1, when there is one.
     pub slot1_len: Option<usize>,
+    /// The key id slot 0 is (`Job.repo_key_id`), when it is the host key and `keys.json` records
+    /// its id (ipc.md section 6.14, decision 55).
+    pub repo_key_id: Option<[u8; 32]>,
 }
 
 /// Builds the `Job` message of `spec` and validates it as the worker will.
@@ -261,12 +267,14 @@ pub fn build_job(spec: &JobSpec, ctx: &BuildCtx<'_>) -> Result<pb::Job, SpecErro
         JobSpec::Keys {
             add,
             remove_key_ids,
+            list_existing,
         } => Spec::Keys(pb::KeysSpec {
             add: *add,
             remove_key_ids: remove_key_ids
                 .iter()
                 .map(|k| Bytes::copy_from_slice(k))
                 .collect(),
+            list_existing: *list_existing,
         }),
     };
     let mut slots = vec![pb::SecretSlot {
@@ -286,6 +294,7 @@ pub fn build_job(spec: &JobSpec, ctx: &BuildCtx<'_>) -> Result<pb::Job, SpecErro
         kind: spec.kind() as i32,
         secret_slots: slots,
         spec: Some(job_spec),
+        repo_key_id: ctx.repo_key_id.map(|k| Bytes::copy_from_slice(&k)),
     };
     let frame = pb::RepoFrame {
         frame: Some(pb::repo_frame::Frame::Job(job.clone())),
@@ -346,6 +355,7 @@ mod tests {
                     agent_version: "0.1.0",
                     slot0_len: 32,
                     slot1_len: None,
+                    repo_key_id: None,
                 },
             )
             .unwrap();
@@ -395,6 +405,7 @@ mod tests {
             agent_version: "0.1.0",
             slot0_len: 43,
             slot1_len: s1,
+            repo_key_id: None,
         }
     }
 
@@ -436,6 +447,7 @@ mod tests {
                 JobSpec::Keys {
                     add: true,
                     remove_key_ids: vec![[2; 32]],
+                    list_existing: true,
                 },
                 Some(30),
             ),
@@ -443,6 +455,7 @@ mod tests {
                 JobSpec::Keys {
                     add: false,
                     remove_key_ids: vec![],
+                    list_existing: false,
                 },
                 None,
             ),
@@ -502,7 +515,8 @@ mod tests {
         assert!(
             JobSpec::Keys {
                 add: false,
-                remove_key_ids: vec![]
+                remove_key_ids: vec![],
+                list_existing: false,
             }
             .writes()
         );

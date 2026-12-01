@@ -203,6 +203,7 @@ pub fn job(kind: JobKind) -> pb::Job {
         JobKind::Keys => Spec::Keys(pb::KeysSpec {
             add: true,
             remove_key_ids: vec![id(3)],
+            list_existing: true,
         }),
         JobKind::Unspecified => unreachable!(),
     };
@@ -212,6 +213,7 @@ pub fn job(kind: JobKind) -> pb::Job {
         kind: kind as i32,
         secret_slots: secret_slots(kind, add),
         spec: Some(spec),
+        repo_key_id: None,
     }
 }
 
@@ -268,7 +270,8 @@ pub fn result_for(kind: JobKind) -> pb::JobResult {
             r.files_new = 5;
             r.bytes_added = 9;
         }
-        JobKind::Init | JobKind::Keys => r.key_ids = vec![id(0x21), id(0x22)],
+        JobKind::Init => r.key_ids = vec![id(0x21), id(0x22)],
+        JobKind::Keys => r.added_key_ids = vec![id(0x21)],
         JobKind::RestorePlan => r.manifest = Bytes::from_static(b"{\"format_version\":1}"),
         JobKind::Snapshots => r.snapshots = vec![snapshot_info(1), snapshot_info(2)],
         _ => {}

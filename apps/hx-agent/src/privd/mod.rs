@@ -34,6 +34,7 @@ pub mod error;
 pub mod hardening;
 pub mod identity;
 pub mod image;
+pub mod keybox;
 pub mod limiter;
 pub mod log;
 pub mod nonce;

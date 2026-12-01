@@ -78,14 +78,16 @@ pub fn begin_secret_upload<T: Transport + Clone + 'static>(
     }
 }
 
-/// Opens a sealed `DRIVE_TOKEN` slot (ipc.md 5.2, 6.14 step 1). The nonce is looked up and
-/// removed **first**; every later failure of nonce, key id and open is the one `PERMISSION_DENIED`.
-fn open_sealed<T: Transport + Clone + 'static>(
+/// Opens a sealed slot of `kind` (a `DRIVE_TOKEN`, ipc.md 5.2, 6.14 step 1; a `RECOVERY_ACK`,
+/// `ConfirmRecoveryKey`). The nonce is looked up and removed **first**; every later failure of
+/// nonce, key id and open is the one `PERMISSION_DENIED`.
+pub(crate) fn open_sealed<T: Transport + Clone + 'static>(
     d: &Daemon<T>,
     ctx: &Ctx,
     desktop: &str,
     slot: &pb::SecretSlot,
     sealed: &[u8],
+    kind: SealedKind,
 ) -> Result<Zeroizing<Vec<u8>>, CmdError> {
     if !d
         .nonces
@@ -111,16 +113,7 @@ fn open_sealed<T: Transport + Clone + 'static>(
         return Err(refused());
     }
     let nonce: [u8; NONCE_LEN] = slot.upload_nonce[..].try_into().map_err(|_| refused())?;
-    open_secret(
-        secret_key,
-        &owner,
-        desktop,
-        SealedKind::DriveToken,
-        &nonce,
-        sealed,
-        d.now(),
-    )
-    .map_err(|_| refused())
+    open_secret(secret_key, &owner, desktop, kind, &nonce, sealed, d.now()).map_err(|_| refused())
 }
 
 fn job_running<T: Transport + Clone + 'static>(d: &Daemon<T>, busy: &str) -> CmdError {
@@ -173,7 +166,14 @@ pub async fn set_backup_credentials<T: Transport + Clone + 'static>(
         )
     };
     let (json, at) = if slot.sealed {
-        let value = open_sealed(d, ctx, &desktop, &slot, given.expose())?;
+        let value = open_sealed(
+            d,
+            ctx,
+            &desktop,
+            &slot,
+            given.expose(),
+            SealedKind::DriveToken,
+        )?;
         drop(given);
         if !is_drive_token_value(&value) {
             return Err(bad_value());
